@@ -111,6 +111,7 @@ local CrankSessionId = nil
 local CrankCyclePacket = nil
 local LastCrankTappedCycle = 0
 local CrankStartCooldown = 0
+local CrankStopRequestedAt = 0
 
 local CheckoutMinigameRemote = nil
 local CheckoutSessionId = nil
@@ -1254,6 +1255,7 @@ local function onCrankClientEvent(action, payload)
 			CrankSessionId = payload.Id
 			CrankCyclePacket = nil
 			LastCrankTappedCycle = 0
+			CrankStopRequestedAt = 0
 		end
 	elseif action == "Started" or action == "Cycle" then
 		if payload.Id == CrankSessionId and isValidCrankCycle(payload) then
@@ -1281,6 +1283,7 @@ local function onCrankClientEvent(action, payload)
 			CrankSessionId = nil
 			CrankCyclePacket = nil
 			LastCrankTappedCycle = 0
+			CrankStopRequestedAt = 0
 			if payload.Reason == "NoEnergy" then
 				CrankStartCooldown = os.clock() + 12
 			elseif payload.Reason == "BatteryFull" then
@@ -1354,6 +1357,21 @@ end
 ensureCrankRemoteBound()
 if RunService and RunService.Heartbeat then
 	trackConnection(RunService.Heartbeat:Connect(stepAutoCrankMinigame))
+end
+
+local function stopCrankSession(force)
+	if not CrankSessionId or not CrankRemote or not CrankRemote.FireServer then
+		return false
+	end
+	local now = os.clock()
+	if not force and (now - CrankStopRequestedAt) < 0.6 then
+		return false
+	end
+	CrankStopRequestedAt = now
+	pcall(function()
+		CrankRemote:FireServer("Stop", CrankSessionId)
+	end)
+	return true
 end
 
 local function needsElectricityCrank()
@@ -1797,6 +1815,9 @@ local function runStopThiefStep(character, rootPart)
 end
 
 local function needsBloxBull()
+	if Workspace:GetAttribute("TutorialMode") == true then
+		return false
+	end
 	if os.clock() < BloxBullCooldown then
 		return false
 	end
@@ -1815,8 +1836,8 @@ local function needsBloxBull()
 	return true
 end
 
-local function findBloxBullVendor(character, rootPart)
-	if isCarryingTrash(character) then
+local function findBloxBullVendor(character, rootPart, ignoreTrash)
+	if not ignoreTrash and isCarryingTrash(character) then
 		return nil, nil, math.huge
 	end
 
@@ -1847,6 +1868,13 @@ local function findBloxBullVendor(character, rootPart)
 	end
 
 	return bestPrompt, bestCF, bestDist
+end
+
+local function hasUrgentBloxBull(character, rootPart)
+	if not AutoBuyBloxBull or not needsBloxBull() then
+		return false
+	end
+	return findBloxBullVendor(character, rootPart, true) ~= nil
 end
 
 local function runBloxBullStep(character, rootPart)
@@ -2158,9 +2186,22 @@ task.spawn(function()
 					ensureCheckoutMinigameRemoteBound()
 				end
 
-				-- Hybrid auto-exit from active Checkout session
+				local urgentBloxBull = hasUrgentBloxBull(character, rootPart)
+
+				-- Interrupt active sessions or run normal Checkout exit logic
 				local checkoutExitStatusShown = false
-				if CheckoutSessionId ~= nil then
+				if urgentBloxBull then
+					if CheckoutSessionId ~= nil then
+						stopCheckoutSession(false)
+						updateStatusUI("Stamina Rendah -> Keluar Kasir untuk BloxBull")
+						checkoutExitStatusShown = true
+					end
+					if CrankSessionId ~= nil then
+						stopCrankSession(false)
+						updateStatusUI("Stamina Rendah -> Stop Crank untuk BloxBull")
+						checkoutExitStatusShown = true
+					end
+				elseif CheckoutSessionId ~= nil then
 					if not AutoCashier then
 						if CheckoutAutoManaged then
 							stopCheckoutSession(false)
@@ -2216,8 +2257,26 @@ task.spawn(function()
 				else
 					local didWork = false
 
-					-- Priority 0: Hand-Free Guard (dispose trash before other tasks)
-					if AutoClean and isCarryingTrash(character) then
+					-- Priority 0 (URGENT): Drink BloxBull immediately when stamina <= threshold
+					if urgentBloxBull then
+						if isCarryingTrash(character) then
+							local dumpPrompt, dumpCF = findDumpsterTarget(rootPart)
+							if dumpPrompt and dumpCF then
+								updateStatusUI("Stamina Rendah -> Buang Sampah dulu untuk BloxBull")
+								teleportIfAllowed(rootPart, dumpCF, 5)
+								if safeFirePrompt(dumpPrompt) then
+									Stats.Clean = Stats.Clean + 1
+									task.wait(0.25)
+									didWork = true
+								end
+							end
+						else
+							didWork = runBloxBullStep(character, rootPart)
+						end
+					end
+
+					-- Priority 0.25: Hand-Free Guard (dispose trash before other tasks)
+					if not didWork and AutoClean and isCarryingTrash(character) then
 						local trashAmt = tonumber(character:GetAttribute("CarryingTrash_Amount")) or 1
 						if trashAmt >= 2 or not findTrashBinTarget(character, rootPart) then
 							didWork = runDisposeTrashStep(character, rootPart)
@@ -2227,11 +2286,6 @@ task.spawn(function()
 					-- Priority 0.5: Catch stealing customers
 					if not didWork and AutoStopThief then
 						didWork = runStopThiefStep(character, rootPart)
-					end
-
-					-- Priority 0.75: Drink BloxBull when stamina is low
-					if not didWork and AutoBuyBloxBull then
-						didWork = runBloxBullStep(character, rootPart)
 					end
 
 					-- Priority 1: Checkout (only when customer is waiting)
@@ -2435,6 +2489,7 @@ local function fullCleanup()
 	CrankSessionId = nil
 	CrankCyclePacket = nil
 	LastCrankTappedCycle = 0
+	CrankStopRequestedAt = 0
 	CrankRemote = nil
 	CheckoutSessionId = nil
 	CheckoutActiveRegister = nil
