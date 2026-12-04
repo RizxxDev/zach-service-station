@@ -1,0 +1,2874 @@
+-- Zach's Service Station | Auto Farm, QoL & Utility
+-- Integrated with FuelHandler, JanitorHandler, DeliveryAndHandling, CrankController & ProductHandler internals
+-- Compatible with Roblox Luau & standard Lua 5.4 syntax checks
+
+---------------------------------------
+-- SERVICES
+---------------------------------------
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local VirtualUser = game:GetService("VirtualUser")
+local CollectionService = game:GetService("CollectionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+
+---------------------------------------
+-- CONSTANTS & CONFIGURATION
+---------------------------------------
+local CONFIG_FOLDER = "ZachServiceStation"
+local MAX_HIGHLIGHTS = 25
+
+local ESP_COLORS = {
+	checkout = Color3.fromRGB(46, 204, 113),
+	pump = Color3.fromRGB(243, 156, 18),
+	clean = Color3.fromRGB(231, 76, 60),
+	restock = Color3.fromRGB(52, 152, 219),
+}
+
+local BUSY_TASK_LOCKS = {
+	RefuelingCar = true,
+	RepairingPump = true,
+	WashingWindshield = true,
+	Cleaning = true,
+	ThrowTrashbag = true,
+	PlacingProducts = true,
+	ScanningItems = true,
+	DrinkingBloxBull = true,
+}
+
+local EXACT_PROMPT_CATEGORY = {
+	Refuel = "pump",
+	FinishFuel = "pump",
+	RepairPump = "pump",
+	CleanWindshield = "clean",
+	CleaningKit = "clean",
+	Clean = "clean",
+	EmptyTrashbin = "clean",
+	ThrowTrashbag = "clean",
+	PickUp = "restock",
+	StartScanning = "checkout",
+	StopThief = "clean",
+	BuyBloxBull = "clean",
+}
+
+local STATION_CATEGORY_ORDER = { "pump", "clean", "restock" }
+
+local STATION_KEYWORDS = {
+	pump = { "pump", "fuel", "gas", "refuel", "nozzle", "petrol", "bensin", "fill" },
+	clean = { "trash", "garbage", "rubbish", "mop", "sweep", "clean", "spill", "mess", "litter", "dirt", "wipe", "sampah", "dumpster", "window", "toilet", "sink", "mirror", "solar" },
+	restock = { "restock", "stock", "refill", "shelf", "shelves", "crate", "supply", "box", "rak", "pickup" },
+}
+
+---------------------------------------
+-- STATE & LIFECYCLE
+---------------------------------------
+local Running = true
+local Connections = {}
+
+local AutoCashier = false
+local CheckoutIdleExitDelay = 1.5
+local AutoTeleport = true
+
+local AutoPump = false
+local AutoRepairPump = false
+local AutoWashWindshield = false
+local AutoClean = false
+local AutoRestock = false
+local AutoCrankMinigame = false
+local AutoStartCrank = false
+local CrankStartThreshold = 0.8
+local CrankMinStamina = 25
+
+local AutoStopThief = false
+local AutoBuyBloxBull = false
+local BloxBullMinStamina = 25
+
+local AutoFarmPaused = false
+local PromptEnabled = false
+local AntiAfkEnabled = true
+
+local EspEnabled = false
+local EspCategories = {
+	checkout = true,
+	pump = true,
+	clean = true,
+	restock = true,
+}
+
+local StationDelay = 0.35
+local CurrentWalkSpeed = 16
+
+local TrackedPrompts = {}
+local OriginalPrompts = {}
+local ActiveHighlights = {}
+local WindshieldAttemptCooldown = {}
+
+local CrankRemote = nil
+local CrankSessionId = nil
+local CrankCyclePacket = nil
+local LastCrankTappedCycle = 0
+local CrankStartCooldown = 0
+
+local CheckoutMinigameRemote = nil
+local CheckoutSessionId = nil
+local CheckoutActiveRegister = nil
+local CheckoutSessionBypass = false
+local CheckoutIsIdle = false
+local CheckoutIdleSince = nil
+local CheckoutStopRequestedAt = 0
+local CheckoutStartCooldown = 0
+local CheckoutAutoManaged = false
+local CheckoutCycle = nil
+local LastCheckoutAttemptSeq = 0
+local ThiefCooldown = {}
+local BloxBullCooldown = 0
+
+local Stats = {
+	Checkout = 0,
+	Pump = 0,
+	Clean = 0,
+	Restock = 0,
+	Crank = 0,
+	Thief = 0,
+}
+
+local CurrentStatus = "Standby"
+local LastStatusRender = ""
+
+-- Forward UI references
+local Rayfield
+local Window
+local StatusParagraph
+local DebugResultParagraph
+local AutoCashierToggle
+
+local function trackConnection(conn)
+	if conn then
+		table.insert(Connections, conn)
+	end
+	return conn
+end
+
+---------------------------------------
+-- CHARACTER & GAME STATE GUARDS
+---------------------------------------
+local function getCharacterParts()
+	local character = LocalPlayer and LocalPlayer.Character
+	if not character then
+		return nil, nil, nil
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local rootPart = character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not rootPart or humanoid.Health <= 0 then
+		return nil, nil, nil
+	end
+	return character, humanoid, rootPart
+end
+
+local function getCharacterRootPart()
+	local _, _, rootPart = getCharacterParts()
+	return rootPart
+end
+
+local function isStationTransitioning()
+	if Workspace:GetAttribute("StaticTransitioning") == true then
+		return true
+	end
+	if Workspace:GetAttribute("Station_Renovating") == true then
+		return true
+	end
+	return false
+end
+
+local function isPlayerBusy(rootPart)
+	if CrankSessionId ~= nil then
+		return true, "Cranking"
+	end
+	if CheckoutSessionId ~= nil then
+		return true, "ScanningItems"
+	end
+	if rootPart and rootPart.Anchored == true then
+		return true, "Anchored"
+	end
+	if ProximityPromptService and ProximityPromptService.Enabled == false then
+		return true, "PromptLocked"
+	end
+	if LocalPlayer then
+		local lock = LocalPlayer:GetAttribute("TaskLock")
+		if lock and BUSY_TASK_LOCKS[lock] then
+			return true, lock
+		end
+	end
+	return false, nil
+end
+
+local function isCarryingTrash(character)
+	return character ~= nil and character:GetAttribute("CarryingTrash") == true
+end
+
+local function getCarryingBox(character)
+	if not character then
+		return nil
+	end
+	return character:FindFirstChild("RestockBox")
+end
+
+local function getWorkCFrame(attachmentOrPart, fallbackPos)
+	if attachmentOrPart then
+		if attachmentOrPart:IsA("Attachment") then
+			return attachmentOrPart.WorldCFrame + Vector3.new(0, 3, 0)
+		elseif attachmentOrPart:IsA("BasePart") then
+			return CFrame.new(attachmentOrPart.Position + Vector3.new(0, 3, 0))
+		end
+	end
+	if fallbackPos then
+		return CFrame.new(fallbackPos + Vector3.new(0, 3, 0))
+	end
+	return nil
+end
+
+---------------------------------------
+-- PROMPT CACHE, GEOMETRY & CLASSIFICATION
+---------------------------------------
+local function isInsidePlayerCharacter(inst)
+	local curr = inst and inst.Parent
+	while curr and curr ~= Workspace do
+		if Players:GetPlayerFromCharacter(curr) ~= nil then
+			return true
+		end
+		curr = curr.Parent
+	end
+	return false
+end
+
+local function getPromptWorldPosition(prompt)
+	if not prompt or not prompt.Parent then
+		return nil
+	end
+
+	local parent = prompt.Parent
+	if parent:IsA("Attachment") then
+		return parent.WorldPosition
+	elseif parent:IsA("BasePart") then
+		return parent.Position
+	elseif parent:IsA("Model") then
+		local ok, pivot = pcall(function()
+			return parent:GetPivot()
+		end)
+		if ok and pivot then
+			return pivot.Position
+		end
+	end
+
+	local curr = parent.Parent
+	while curr and curr ~= Workspace do
+		if curr:IsA("BasePart") then
+			return curr.Position
+		elseif curr:IsA("Model") then
+			local ok, pivot = pcall(function()
+				return curr:GetPivot()
+			end)
+			if ok and pivot then
+				return pivot.Position
+			end
+		end
+		curr = curr.Parent
+	end
+
+	return nil
+end
+
+local function getPromptAdornee(prompt)
+	if not prompt or not prompt.Parent then
+		return nil
+	end
+
+	local fallbackPart = nil
+	local curr = prompt.Parent
+	if curr:IsA("Attachment") then
+		curr = curr.Parent
+	end
+
+	while curr and curr ~= Workspace do
+		if curr:IsA("BasePart") and not fallbackPart then
+			fallbackPart = curr
+		elseif curr:IsA("Model") then
+			local n = curr.Name
+			if n ~= "Items" then
+				return curr
+			end
+		end
+		curr = curr.Parent
+	end
+
+	return fallbackPart
+end
+
+local function classifyPrompt(prompt)
+	if not prompt or not prompt.Parent then
+		return nil
+	end
+	if isInsidePlayerCharacter(prompt) then
+		return nil
+	end
+
+	local exact = EXACT_PROMPT_CATEGORY[prompt.Name]
+	if exact then
+		return exact
+	end
+
+	local parts = {
+		string.lower(prompt.ActionText or ""),
+		string.lower(prompt.ObjectText or ""),
+		string.lower(prompt.Name or ""),
+	}
+
+	local anc = prompt.Parent
+	local depth = 0
+	while anc and anc ~= Workspace and depth < 3 do
+		table.insert(parts, string.lower(anc.Name or ""))
+		anc = anc.Parent
+		depth = depth + 1
+	end
+
+	local haystack = table.concat(parts, " ")
+	for _, category in ipairs(STATION_CATEGORY_ORDER) do
+		local keywords = STATION_KEYWORDS[category]
+		for _, kw in ipairs(keywords) do
+			if string.find(haystack, kw, 1, true) then
+				return category
+			end
+		end
+	end
+
+	return nil
+end
+
+local function registerPrompt(inst)
+	if inst and inst:IsA("ProximityPrompt") then
+		TrackedPrompts[inst] = true
+		if PromptEnabled then
+			if OriginalPrompts[inst] == nil then
+				OriginalPrompts[inst] = inst.HoldDuration
+			end
+			inst.HoldDuration = 0
+		end
+	end
+end
+
+local function unregisterPrompt(inst)
+	if inst and inst:IsA("ProximityPrompt") then
+		TrackedPrompts[inst] = nil
+		OriginalPrompts[inst] = nil
+	end
+end
+
+local function applyInstantPrompts()
+	for prompt, _ in pairs(TrackedPrompts) do
+		if prompt and prompt.Parent then
+			if PromptEnabled then
+				if OriginalPrompts[prompt] == nil then
+					OriginalPrompts[prompt] = prompt.HoldDuration
+				end
+				prompt.HoldDuration = 0
+			else
+				if OriginalPrompts[prompt] ~= nil then
+					prompt.HoldDuration = OriginalPrompts[prompt]
+					OriginalPrompts[prompt] = nil
+				end
+			end
+		else
+			TrackedPrompts[prompt] = nil
+			OriginalPrompts[prompt] = nil
+		end
+	end
+end
+
+local function restoreAllPrompts()
+	for prompt, origDuration in pairs(OriginalPrompts) do
+		if prompt and prompt.Parent then
+			pcall(function()
+				prompt.HoldDuration = origDuration
+			end)
+		end
+	end
+	OriginalPrompts = {}
+end
+
+local function safeFirePrompt(prompt)
+	if not prompt or not prompt.Parent or not prompt.Enabled then
+		return false
+	end
+	if ProximityPromptService and ProximityPromptService.Enabled == false then
+		return false
+	end
+	if type(fireproximityprompt) ~= "function" then
+		return false
+	end
+	local ok = pcall(fireproximityprompt, prompt)
+	return ok
+end
+
+local function getTaggedSafe(tagName)
+	local ok, res = pcall(function()
+		return CollectionService:GetTagged(tagName)
+	end)
+	if ok and type(res) == "table" then
+		return res
+	end
+	return {}
+end
+
+-- Seed prompt cache once and track changes incrementally
+for _, desc in ipairs(Workspace:GetDescendants()) do
+	registerPrompt(desc)
+end
+
+trackConnection(Workspace.DescendantAdded:Connect(function(desc)
+	registerPrompt(desc)
+end))
+
+trackConnection(Workspace.DescendantRemoving:Connect(function(desc)
+	unregisterPrompt(desc)
+end))
+
+---------------------------------------
+-- UI HELPERS
+---------------------------------------
+local function getTotalActions()
+	return Stats.Checkout + Stats.Pump + Stats.Clean + Stats.Restock + Stats.Crank + Stats.Thief
+end
+
+local function updateStatusUI(statusText)
+	if statusText then
+		CurrentStatus = statusText
+	end
+	local rendered = string.format(
+		"Status: %s\nCheckout: %d | Pump: %d | Clean: %d | Restock: %d | Crank: %d | Thief: %d (Total: %d)",
+		CurrentStatus,
+		Stats.Checkout,
+		Stats.Pump,
+		Stats.Clean,
+		Stats.Restock,
+		Stats.Crank,
+		Stats.Thief,
+		getTotalActions()
+	)
+	if rendered ~= LastStatusRender then
+		LastStatusRender = rendered
+		if StatusParagraph and StatusParagraph.Set then
+			pcall(function()
+				StatusParagraph:Set({
+					Title = "Status & Statistik",
+					Content = rendered,
+				})
+			end)
+		end
+	end
+end
+
+---------------------------------------
+-- MOVEMENT & TELEPORT HELPER
+---------------------------------------
+local function teleportIfAllowed(rootPart, targetCFrame, minDist)
+	if not AutoTeleport or not rootPart or not targetCFrame then
+		return false
+	end
+	if rootPart.Anchored == true then
+		return false
+	end
+	local threshold = minDist or 2
+	if (rootPart.Position - targetCFrame.Position).Magnitude > threshold then
+		rootPart.CFrame = targetCFrame
+		task.wait(0.15)
+		return true
+	end
+	return false
+end
+
+local function isWithinDistance(rootPart, pos, maxDist)
+	if not rootPart or not pos then
+		return false
+	end
+	return (pos - rootPart.Position).Magnitude <= maxDist
+end
+
+---------------------------------------
+-- FUEL HANDLER REAL INTEGRATION
+---------------------------------------
+local function hasEnoughFuelForCar(car, pump)
+	if not pump then
+		return true
+	end
+	local pumpType = pump:GetAttribute("Type")
+	if pumpType == "Electricity" then
+		return true
+	end
+	local dynamic = Workspace:FindFirstChild("Dynamic")
+	local fuelTanks = dynamic and dynamic:FindFirstChild("FuelTanks")
+	if fuelTanks and type(pumpType) == "string" then
+		local available = tonumber(fuelTanks:GetAttribute(pumpType))
+		local needed = tonumber(car:GetAttribute("RequiredFuel")) or 0
+		if available ~= nil and available < needed then
+			return false
+		end
+	end
+	return true
+end
+
+local function findFinishFuelTarget(rootPart)
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestDist = math.huge
+
+	for _, car in ipairs(getTaggedSafe("RefuelingCar")) do
+		if car and car.Parent and car:IsDescendantOf(Workspace) then
+			if car:GetAttribute("AwaitingFuelFinish") == true and not car:GetAttribute("RefuelDeparting") then
+				local lid = car:FindFirstChild("Lid")
+				local prompt = lid and lid:FindFirstChild("FinishFuel")
+				if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+					local pos = getPromptWorldPosition(prompt)
+					if pos and rootPart then
+						local dist = (pos - rootPart.Position).Magnitude
+						local maxDist = (prompt.MaxActivationDistance or 7) + 2
+						if AutoTeleport or dist <= maxDist then
+							if dist < bestDist then
+								local carRoot = car:FindFirstChild("Root")
+								local pumpVal = carRoot and carRoot:FindFirstChild("Pump")
+								local pump = pumpVal and pumpVal.Value
+								local pumpRoot = pump and pump:FindFirstChild("Root")
+								local workAtt = pumpRoot and pumpRoot:FindFirstChild("WorkPosition")
+								bestDist = dist
+								bestPrompt = prompt
+								bestCF = getWorkCFrame(workAtt, pos)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestCF, bestDist
+end
+
+local function findRefuelTarget(character, rootPart)
+	if isCarryingTrash(character) then
+		return nil, nil, math.huge
+	end
+
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestDist = math.huge
+
+	for _, car in ipairs(getTaggedSafe("RefuelingCar")) do
+		if car and car.Parent and car:IsDescendantOf(Workspace) then
+			if
+				not car:GetAttribute("IsRefilling")
+				and not car:GetAttribute("IsRefueld")
+				and not car:GetAttribute("RefuelDeparting")
+			then
+				local lid = car:FindFirstChild("Lid")
+				local prompt = lid and lid:FindFirstChild("Refuel")
+				if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+					local carRoot = car:FindFirstChild("Root")
+					local pumpVal = carRoot and carRoot:FindFirstChild("Pump")
+					local pump = pumpVal and pumpVal.Value
+
+					local pumpReady = true
+					if car:GetAttribute("EventIncidentId") ~= "GhostCar" and pump then
+						if
+							pump:GetAttribute("Broken") == true
+							or pump:GetAttribute("PowerEnabled") == false
+							or pump:GetAttribute("PowerPowered") ~= true
+							or not hasEnoughFuelForCar(car, pump)
+						then
+							pumpReady = false
+						end
+					end
+
+					if pumpReady then
+						local pos = getPromptWorldPosition(prompt)
+						if pos and rootPart then
+							local dist = (pos - rootPart.Position).Magnitude
+							local maxDist = (prompt.MaxActivationDistance or 7) + 2
+							if AutoTeleport or dist <= maxDist then
+								if dist < bestDist then
+									local pumpRoot = pump and pump:FindFirstChild("Root")
+									local workAtt = pumpRoot and pumpRoot:FindFirstChild("WorkPosition")
+									bestDist = dist
+									bestPrompt = prompt
+									bestCF = getWorkCFrame(workAtt, pos)
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestCF, bestDist
+end
+
+local function findRepairPumpTarget(character, rootPart)
+	if isCarryingTrash(character) then
+		return nil, nil, math.huge
+	end
+
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestDist = math.huge
+
+	for _, pump in ipairs(getTaggedSafe("FuelPump")) do
+		if pump and pump.Parent and pump:IsDescendantOf(Workspace) and pump:GetAttribute("Broken") == true then
+			local prompt = pump:FindFirstChild("RepairPump", true)
+			if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+				local pos = getPromptWorldPosition(prompt)
+				if pos and rootPart then
+					local dist = (pos - rootPart.Position).Magnitude
+					local maxDist = (prompt.MaxActivationDistance or 7) + 2
+					if AutoTeleport or dist <= maxDist then
+						if dist < bestDist then
+							local pumpRoot = pump:FindFirstChild("Root")
+							local workAtt = pumpRoot and pumpRoot:FindFirstChild("WorkPosition")
+							bestDist = dist
+							bestPrompt = prompt
+							bestCF = getWorkCFrame(workAtt, pos)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestCF, bestDist
+end
+
+local function findCleaningKitPrompt(rootPart)
+	local bestPrompt = nil
+	local bestPos = nil
+	local bestDist = math.huge
+
+	for prompt, _ in pairs(TrackedPrompts) do
+		if prompt and prompt.Parent and prompt.Enabled and prompt.Name == "CleaningKit" then
+			local pos = getPromptWorldPosition(prompt)
+			if pos and rootPart then
+				local dist = (pos - rootPart.Position).Magnitude
+				local maxDist = (prompt.MaxActivationDistance or 7) + 2
+				if AutoTeleport or dist <= maxDist then
+					if dist < bestDist then
+						bestDist = dist
+						bestPrompt = prompt
+						bestPos = pos
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestPos, bestDist
+end
+
+local function findWindshieldTarget(character, rootPart)
+	if isCarryingTrash(character) or getCarryingBox(character) ~= nil then
+		return nil, nil, nil, math.huge
+	end
+
+	local now = os.clock()
+	local bestCar = nil
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestDist = math.huge
+
+	for _, car in ipairs(getTaggedSafe("RefuelingCar")) do
+		if car and car.Parent and car:IsDescendantOf(Workspace) then
+			local cd = WindshieldAttemptCooldown[car]
+			if
+				(not cd or now >= cd)
+				and not car:GetAttribute("IsWindshieldWashing")
+				and not car:GetAttribute("WindshieldWashed")
+				and not car:GetAttribute("RefuelDeparting")
+			then
+				local washWin = car:FindFirstChild("WashWindow", true)
+				local prompt = washWin and washWin:FindFirstChild("CleanWindshield")
+				if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+					local pos = getPromptWorldPosition(prompt)
+					if pos and rootPart then
+						local dist = (pos - rootPart.Position).Magnitude
+						local maxDist = (prompt.MaxActivationDistance or 7) + 2
+						if AutoTeleport or dist <= maxDist then
+							if dist < bestDist then
+								local carRoot = car:FindFirstChild("Root")
+								local workAtt = carRoot and carRoot:FindFirstChild("WashWindow_Pos")
+								bestDist = dist
+								bestCar = car
+								bestPrompt = prompt
+								bestCF = getWorkCFrame(workAtt, pos)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestCar, bestPrompt, bestCF, bestDist
+end
+
+local function runPumpStep(character, rootPart)
+	local finishPrompt, finishCF = findFinishFuelTarget(rootPart)
+	if finishPrompt and finishCF then
+		updateStatusUI("Mengembalikan Nozzle (FinishFuel)")
+		teleportIfAllowed(rootPart, finishCF, 5)
+		if safeFirePrompt(finishPrompt) then
+			Stats.Pump = Stats.Pump + 1
+			updateStatusUI("FinishFuel")
+			task.wait(StationDelay)
+			return true
+		end
+	end
+
+	local refuelPrompt, refuelCF = findRefuelTarget(character, rootPart)
+	if refuelPrompt and refuelCF then
+		updateStatusUI("Mengisi Bensin (Refuel)")
+		teleportIfAllowed(rootPart, refuelCF, 5)
+		if safeFirePrompt(refuelPrompt) then
+			Stats.Pump = Stats.Pump + 1
+			updateStatusUI("Refueling Car")
+			task.wait(math.max(0.25, StationDelay))
+			return true
+		end
+	end
+
+	return false
+end
+
+local function runRepairPumpStep(character, rootPart)
+	local repairPrompt, repairCF = findRepairPumpTarget(character, rootPart)
+	if repairPrompt and repairCF then
+		updateStatusUI("Memperbaiki Pompa (RepairPump)")
+		teleportIfAllowed(rootPart, repairCF, 5)
+		if safeFirePrompt(repairPrompt) then
+			Stats.Pump = Stats.Pump + 1
+			updateStatusUI("Repairing Pump")
+			task.wait(math.max(0.25, StationDelay))
+			return true
+		end
+	end
+	return false
+end
+
+local function runWindshieldStep(character, rootPart)
+	local car, prompt, workCF = findWindshieldTarget(character, rootPart)
+	if not car or not prompt or not workCF then
+		return false
+	end
+
+	if character:GetAttribute("GotWindshieldCleaningKit") ~= true then
+		local kitPrompt, kitPos = findCleaningKitPrompt(rootPart)
+		if kitPrompt and kitPos then
+			updateStatusUI("Mengambil CleaningKit")
+			teleportIfAllowed(rootPart, CFrame.new(kitPos + Vector3.new(0, 3, 0)), 5)
+			if safeFirePrompt(kitPrompt) then
+				task.wait(0.25)
+				return true
+			end
+		else
+			WindshieldAttemptCooldown[car] = os.clock() + 10
+		end
+	end
+
+	updateStatusUI("Mencuci Kaca Mobil")
+	teleportIfAllowed(rootPart, workCF, 5)
+	if safeFirePrompt(prompt) then
+		Stats.Clean = Stats.Clean + 1
+		updateStatusUI("Washing Windshield")
+		task.wait(math.max(0.25, StationDelay))
+		return true
+	end
+
+	return false
+end
+
+---------------------------------------
+-- JANITOR HANDLER REAL INTEGRATION
+---------------------------------------
+local function isToiletInUse()
+	local dynamic = Workspace:FindFirstChild("Dynamic")
+	local station = dynamic and dynamic:FindFirstChild("Station")
+	local toilet = station and station:FindFirstChild("Toilet")
+	if toilet and toilet:GetAttribute("InUse") == true then
+		return true
+	end
+	return false
+end
+
+local function findDumpsterTarget(rootPart)
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestDist = math.huge
+
+	for _, dumpster in ipairs(getTaggedSafe("Dumpster")) do
+		if dumpster and dumpster.Parent and dumpster:IsDescendantOf(Workspace) then
+			if not dumpster:GetAttribute("InUse") then
+				local prompt = dumpster:FindFirstChild("ThrowTrashbag", true)
+				if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+					local pos = getPromptWorldPosition(prompt)
+					if pos and rootPart then
+						local dist = (pos - rootPart.Position).Magnitude
+						local maxDist = (prompt.MaxActivationDistance or 8) + 2
+						if AutoTeleport or dist <= maxDist then
+							if dist < bestDist then
+								local workAtt = dumpster:FindFirstChild("WorkPosition") or dumpster:FindFirstChild("WorkPosition", true)
+								bestDist = dist
+								bestPrompt = prompt
+								bestCF = getWorkCFrame(workAtt, pos)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestCF, bestDist
+end
+
+local function findTrashBinTarget(character, rootPart)
+	if getCarryingBox(character) ~= nil then
+		return nil, nil, math.huge
+	end
+
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestDist = math.huge
+
+	for _, bin in ipairs(getTaggedSafe("TrashBin")) do
+		if bin and bin.Parent and bin:IsDescendantOf(Workspace) then
+			local stateVal = tonumber(bin:GetAttribute("State")) or 0
+			if not bin:GetAttribute("IsEmptying") and stateVal >= 0.2 then
+				local binRoot = bin:FindFirstChild("Root")
+				local prompt = binRoot and binRoot:FindFirstChild("EmptyTrashbin")
+				if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+					local pos = getPromptWorldPosition(prompt)
+					if pos and rootPart then
+						local dist = (pos - rootPart.Position).Magnitude
+						local maxDist = (prompt.MaxActivationDistance or 7) + 2
+						if AutoTeleport or dist <= maxDist then
+							if dist < bestDist then
+								local workAtt = binRoot:FindFirstChild("WorkPosition")
+								bestDist = dist
+								bestPrompt = prompt
+								bestCF = getWorkCFrame(workAtt, pos)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestCF, bestDist
+end
+
+local function getDynamicMinDirt(folderName)
+	local dynamic = Workspace:FindFirstChild("Dynamic")
+	if not dynamic then
+		return 0.1
+	end
+	if folderName == "Windows" then
+		local station = dynamic:FindFirstChild("Station")
+		local winFolder = station and station:FindFirstChild("Windows")
+		if winFolder then
+			return tonumber(winFolder:GetAttribute("MinDirtToClean")) or 0.1
+		end
+	elseif folderName == "SolarPanels" then
+		local solarFolder = dynamic:FindFirstChild("SolarPanels")
+		if solarFolder then
+			return tonumber(solarFolder:GetAttribute("MinDirtToClean")) or 0.1
+		end
+	end
+	return 0.1
+end
+
+local function isCleanPromptValid(prompt)
+	if not prompt or not prompt.Parent or not prompt.Enabled or prompt.Name ~= "Clean" then
+		return false
+	end
+
+	local objText = prompt.ObjectText or ""
+	if objText == "Mud Pile" or objText == "Puddle" or objText == "Dirt Stain" then
+		return prompt.Parent:GetAttribute("InProgress") ~= true
+	elseif objText == "Dirty Window" then
+		local minDirt = getDynamicMinDirt("Windows")
+		local part = prompt:FindFirstAncestorWhichIsA("BasePart")
+		local sand = part and part:FindFirstChild("Sand")
+		if sand then
+			return sand.Transparency < (1 - minDirt)
+		end
+		return true
+	elseif objText == "Clean Solar Panel" then
+		local minDirt = getDynamicMinDirt("SolarPanels")
+		local model = prompt:FindFirstAncestorOfClass("Model")
+		if model then
+			local panel = model:FindFirstChild("Panel")
+			local dirt = model:FindFirstChild("Dirt")
+			if panel and dirt then
+				return panel.Transparency == 0 and dirt.Transparency < (1 - minDirt)
+			end
+		end
+		return true
+	elseif objText == "Customer Toilet" or objText == "Customer Sink" or objText == "Customer Mirror" then
+		if isToiletInUse() then
+			return false
+		end
+		local model = prompt.Parent and prompt.Parent.Parent
+		local dirt = model and model:FindFirstChild("Dirt")
+		if dirt then
+			return dirt.Transparency < 0.9
+		end
+		return true
+	end
+
+	return true
+end
+
+local function getCleanWorkCFrame(prompt)
+	local curr = prompt and prompt.Parent
+	local depth = 0
+	while curr and curr ~= Workspace and depth < 3 do
+		local wp = curr:FindFirstChild("WorkPosition") or curr:FindFirstChild("WorkPos")
+		if wp and wp:IsA("Attachment") then
+			return getWorkCFrame(wp, nil)
+		end
+		local root = curr:FindFirstChild("Root")
+		if root then
+			local rwp = root:FindFirstChild("WorkPosition") or root:FindFirstChild("WorkPos")
+			if rwp and rwp:IsA("Attachment") then
+				return getWorkCFrame(rwp, nil)
+			end
+		end
+		curr = curr.Parent
+		depth = depth + 1
+	end
+	return getWorkCFrame(nil, getPromptWorldPosition(prompt))
+end
+
+local function findCleanTarget(character, rootPart)
+	if isCarryingTrash(character) then
+		return nil, nil, math.huge
+	end
+
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestDist = math.huge
+
+	for prompt, _ in pairs(TrackedPrompts) do
+		if isCleanPromptValid(prompt) then
+			local pos = getPromptWorldPosition(prompt)
+			if pos and rootPart then
+				local dist = (pos - rootPart.Position).Magnitude
+				local maxDist = (prompt.MaxActivationDistance or 7) + 2
+				if AutoTeleport or dist <= maxDist then
+					if dist < bestDist then
+						bestDist = dist
+						bestPrompt = prompt
+						bestCF = getCleanWorkCFrame(prompt)
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestCF, bestDist
+end
+
+local function runDisposeTrashStep(character, rootPart)
+	if not isCarryingTrash(character) then
+		return false
+	end
+
+	local amount = tonumber(character:GetAttribute("CarryingTrash_Amount")) or 1
+	if amount < 2 then
+		local binPrompt, binCF = findTrashBinTarget(character, rootPart)
+		if binPrompt and binCF then
+			updateStatusUI("Mengambil Sampah (" .. tostring(amount) .. "/2)")
+			teleportIfAllowed(rootPart, binCF, 5)
+			if safeFirePrompt(binPrompt) then
+				Stats.Clean = Stats.Clean + 1
+				updateStatusUI("EmptyTrashbin")
+				task.wait(math.max(0.25, StationDelay))
+				return true
+			end
+		end
+	end
+
+	local dumpPrompt, dumpCF = findDumpsterTarget(rootPart)
+	if dumpPrompt and dumpCF then
+		updateStatusUI("Membuang Sampah ke Dumpster")
+		teleportIfAllowed(rootPart, dumpCF, 5)
+		if safeFirePrompt(dumpPrompt) then
+			Stats.Clean = Stats.Clean + 1
+			updateStatusUI("ThrowTrashbag")
+			task.wait(math.max(0.25, StationDelay))
+			return true
+		end
+	end
+
+	return false
+end
+
+local function runJanitorStep(character, rootPart)
+	if isCarryingTrash(character) then
+		return runDisposeTrashStep(character, rootPart)
+	end
+
+	local cleanPrompt, cleanCF = findCleanTarget(character, rootPart)
+	if cleanPrompt and cleanCF then
+		local objLabel = cleanPrompt.ObjectText
+		if not objLabel or objLabel == "" then
+			objLabel = "Area Stasiun"
+		end
+		updateStatusUI("Membersihkan " .. objLabel)
+		teleportIfAllowed(rootPart, cleanCF, 5)
+		if safeFirePrompt(cleanPrompt) then
+			Stats.Clean = Stats.Clean + 1
+			updateStatusUI("Cleaning " .. objLabel)
+			task.wait(math.max(0.25, StationDelay))
+			return true
+		end
+	end
+
+	local binPrompt, binCF = findTrashBinTarget(character, rootPart)
+	if binPrompt and binCF then
+		updateStatusUI("Mengosongkan Tong Sampah")
+		teleportIfAllowed(rootPart, binCF, 5)
+		if safeFirePrompt(binPrompt) then
+			Stats.Clean = Stats.Clean + 1
+			updateStatusUI("EmptyTrashbin")
+			task.wait(math.max(0.25, StationDelay))
+			return true
+		end
+	end
+
+	return false
+end
+
+---------------------------------------
+-- DELIVERY & RESTOCK REAL INTEGRATION
+---------------------------------------
+local function getBoxFunc()
+	if not ReplicatedStorage then
+		return nil
+	end
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	if not remotes then
+		return nil
+	end
+	return remotes:FindFirstChild("BoxFunc")
+end
+
+local function findBoxForProduct(productName, rootPart)
+	local bestBox = nil
+	local bestPrompt = nil
+	local bestPos = nil
+	local bestDist = math.huge
+
+	local boxGroups = { "StorageBox", "DeliveryBox" }
+	for _, tagName in ipairs(boxGroups) do
+		for _, box in ipairs(getTaggedSafe(tagName)) do
+			if box and box.Parent and box:IsDescendantOf(Workspace) then
+				if
+					box:GetAttribute("DisplayOnly") ~= true
+					and box:GetAttribute("Content") == productName
+					and (tonumber(box:GetAttribute("Amount")) or 0) > 0
+					and box.Parent:GetAttribute("Locked") ~= true
+				then
+					local proxPos = box:FindFirstChild("ProximityPos")
+					local pickPrompt = (proxPos and proxPos:FindFirstChild("PickUp")) or box:FindFirstChild("PickUp", true)
+					if pickPrompt and pickPrompt:IsA("ProximityPrompt") and pickPrompt.Enabled then
+						local pos = getPromptWorldPosition(pickPrompt)
+						if pos and rootPart then
+							local dist = (pos - rootPart.Position).Magnitude
+							if AutoTeleport or dist <= 14 then
+								if dist < bestDist then
+									bestDist = dist
+									bestBox = box
+									bestPrompt = pickPrompt
+									bestPos = pos
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestBox, bestPrompt, bestPos, bestDist
+end
+
+local function findShelfSurfaceNeedingStock(preferredProduct, rootPart)
+	local shelves = getTaggedSafe("Shelf")
+	if #shelves == 0 then
+		local dynamic = Workspace:FindFirstChild("Dynamic")
+		local shelvesFolder = dynamic and dynamic:FindFirstChild("Shelves")
+		if shelvesFolder then
+			shelves = shelvesFolder:GetChildren()
+		end
+	end
+
+	local tutorialMode = Workspace:GetAttribute("TutorialMode") == true
+	local bestShelf = nil
+	local bestPart = nil
+	local bestProd = nil
+	local bestDist = math.huge
+
+	for _, shelf in ipairs(shelves) do
+		if shelf and shelf.Parent and shelf:IsDescendantOf(Workspace) then
+			local skipTutorial = tutorialMode and shelf:GetAttribute("TutorialTaskComplete") == true
+			if not skipTutorial and shelf:GetAttribute("Category") ~= "Garage" then
+				for _, child in ipairs(shelf:GetChildren()) do
+					if child:IsA("BasePart") and string.match(child.Name, "^Valid_") then
+						if child:GetAttribute("Category") ~= "Garage" then
+							local prod = child:GetAttribute("CurrentProduct")
+							local amt = tonumber(child:GetAttribute("Amount")) or 0
+							local maxCap = tonumber(child:GetAttribute("Max")) or 0
+							if type(prod) == "string" and prod ~= "" and maxCap > 0 and amt < maxCap then
+								local matchesPref = (preferredProduct == nil) or (prod == preferredProduct)
+								if matchesPref then
+									local dist = rootPart and (child.Position - rootPart.Position).Magnitude or math.huge
+									if AutoTeleport or dist <= 14 then
+										local hasSupply = (preferredProduct ~= nil) or (findBoxForProduct(prod, rootPart) ~= nil)
+										if hasSupply and dist < bestDist then
+											bestDist = dist
+											bestShelf = shelf
+											bestPart = child
+											bestProd = prod
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestShelf, bestPart, bestProd, bestDist
+end
+
+local function runRestockStep(character, rootPart)
+	if isCarryingTrash(character) then
+		return false
+	end
+
+	local carryBox = getCarryingBox(character)
+	if carryBox then
+		local content = carryBox:GetAttribute("Content")
+		local amt = tonumber(carryBox:GetAttribute("Amount")) or 0
+		if type(content) == "string" and content ~= "" and amt > 0 then
+			local shelf, validPart = findShelfSurfaceNeedingStock(content, rootPart)
+			if not shelf or not validPart then
+				return false
+			end
+
+			updateStatusUI("Restocking " .. content)
+			teleportIfAllowed(rootPart, CFrame.new(validPart.Position + Vector3.new(0, 2, 0)), 10)
+			if not isWithinDistance(rootPart, validPart.Position, 14) then
+				return false
+			end
+
+			local boxFunc = getBoxFunc()
+			if boxFunc and boxFunc.InvokeServer then
+				local ok, res = pcall(function()
+					return boxFunc:InvokeServer("PlaceAtShelf", { shelf, validPart })
+				end)
+				if ok and res ~= false then
+					Stats.Restock = Stats.Restock + 1
+					updateStatusUI("Restocked " .. content)
+					task.wait(StationDelay)
+					return true
+				end
+			end
+			return false
+		end
+	end
+
+	-- Stage 1: find shelf surface needing stock & matching StorageBox/DeliveryBox
+	local _, _, prod = findShelfSurfaceNeedingStock(nil, rootPart)
+	if not prod then
+		return false
+	end
+
+	local box, pickPrompt, boxPos = findBoxForProduct(prod, rootPart)
+	if not box or not pickPrompt or not boxPos then
+		return false
+	end
+
+	updateStatusUI("Mengambil Box " .. prod)
+	teleportIfAllowed(rootPart, CFrame.new(boxPos + Vector3.new(0, 2, 0)), 6)
+	if safeFirePrompt(pickPrompt) then
+		task.wait(math.max(0.25, StationDelay))
+		return true
+	end
+
+	return false
+end
+
+---------------------------------------
+-- CRANK GENERATOR INTEGRATION
+---------------------------------------
+local function isValidCrankCycle(pkt)
+	if type(pkt) ~= "table" or pkt.Protocol ~= 4 then
+		return false
+	end
+	if type(pkt.Id) ~= "number" or type(pkt.Cycle) ~= "number" or pkt.Cycle < 1 then
+		return false
+	end
+	if type(pkt.CycleStart) ~= "number" or type(pkt.Duration) ~= "number" or pkt.Duration <= 0 then
+		return false
+	end
+	if type(pkt.TargetAngle) ~= "number" or pkt.TargetAngle < 0 or pkt.TargetAngle > 360 then
+		return false
+	end
+	if type(pkt.Config) ~= "table" or type(pkt.Config.SkillWindowDegrees) ~= "number" or pkt.Config.SkillWindowDegrees <= 0 then
+		return false
+	end
+	return true
+end
+
+local function onCrankClientEvent(action, payload)
+	if not Running or type(payload) ~= "table" then
+		return
+	end
+
+	if action == "Open" then
+		if payload.Protocol == 4 and type(payload.Id) == "number" then
+			CrankSessionId = payload.Id
+			CrankCyclePacket = nil
+			LastCrankTappedCycle = 0
+		end
+	elseif action == "Started" or action == "Cycle" then
+		if payload.Id == CrankSessionId and isValidCrankCycle(payload) then
+			if CrankCyclePacket and payload.Cycle == CrankCyclePacket.Cycle and payload.CycleStart == CrankCyclePacket.CycleStart and not payload.NextCycle then
+				payload.NextCycle = CrankCyclePacket.NextCycle
+			end
+			if payload.Resynced then
+				LastCrankTappedCycle = 0
+			end
+			CrankCyclePacket = payload
+		end
+	elseif action == "Feedback" then
+		if
+			payload.Id == CrankSessionId
+			and CrankCyclePacket
+			and payload.Cycle == CrankCyclePacket.Cycle
+			and isValidCrankCycle(payload.NextCycle)
+			and payload.NextCycle.Id == CrankSessionId
+			and payload.NextCycle.Cycle == CrankCyclePacket.Cycle + 1
+		then
+			CrankCyclePacket.NextCycle = payload.NextCycle
+		end
+	elseif action == "Stopped" then
+		if payload.Id == nil or payload.Id == CrankSessionId then
+			CrankSessionId = nil
+			CrankCyclePacket = nil
+			LastCrankTappedCycle = 0
+			if payload.Reason == "NoEnergy" then
+				CrankStartCooldown = os.clock() + 12
+			elseif payload.Reason == "BatteryFull" then
+				CrankStartCooldown = os.clock() + 5
+			else
+				CrankStartCooldown = os.clock() + 2
+			end
+		end
+	end
+end
+
+local function ensureCrankRemoteBound()
+	if CrankRemote and CrankRemote.Parent then
+		return CrankRemote
+	end
+	if not ReplicatedStorage then
+		return nil
+	end
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local remote = remotes and remotes:FindFirstChild("CrankGenerator")
+	if remote and remote:IsA("RemoteEvent") then
+		CrankRemote = remote
+		trackConnection(remote.OnClientEvent:Connect(onCrankClientEvent))
+		return remote
+	end
+	return nil
+end
+
+local function stepAutoCrankMinigame()
+	if not Running or not AutoCrankMinigame or not CrankSessionId or not CrankCyclePacket or not CrankRemote then
+		return
+	end
+
+	local now = Workspace:GetServerTimeNow()
+	local pkt = CrankCyclePacket
+	if
+		isValidCrankCycle(pkt.NextCycle)
+		and pkt.NextCycle.Id == pkt.Id
+		and pkt.NextCycle.Cycle == pkt.Cycle + 1
+		and now >= pkt.NextCycle.CycleStart
+	then
+		pkt = pkt.NextCycle
+	end
+
+	if LastCrankTappedCycle == pkt.Cycle then
+		return
+	end
+
+	local progress = (now - pkt.CycleStart) / pkt.Duration
+	if progress < 0 or progress >= 1 then
+		return
+	end
+
+	local angle = progress * 360 - 180
+	local target = pkt.TargetAngle - 180
+	local halfWindow = (pkt.Config.SkillWindowDegrees or 20) / 2
+	local diff = math.abs(angle - target)
+
+	if diff <= halfWindow * 0.45 or (angle >= target and diff <= halfWindow * 0.9) then
+		LastCrankTappedCycle = pkt.Cycle
+		local ok = pcall(function()
+			CrankRemote:FireServer("Tap", CrankSessionId, pkt.Cycle, now)
+		end)
+		if ok then
+			Stats.Crank = Stats.Crank + 1
+			updateStatusUI("Cranking Generator (Cycle " .. tostring(pkt.Cycle) .. ")")
+		end
+	end
+end
+
+ensureCrankRemoteBound()
+if RunService and RunService.Heartbeat then
+	trackConnection(RunService.Heartbeat:Connect(stepAutoCrankMinigame))
+end
+
+local function needsElectricityCrank()
+	if os.clock() < CrankStartCooldown then
+		return false
+	end
+	local dynamic = Workspace:FindFirstChild("Dynamic")
+	local fuelTanks = dynamic and dynamic:FindFirstChild("FuelTanks")
+	if not fuelTanks then
+		return false
+	end
+	local elec = tonumber(fuelTanks:GetAttribute("Electricity"))
+	local elecMax = tonumber(fuelTanks:GetAttribute("Electricity_Max"))
+	if not elec or not elecMax or elecMax <= 0 then
+		return false
+	end
+	if (elec / elecMax) >= CrankStartThreshold or elec >= elecMax then
+		return false
+	end
+	if LocalPlayer then
+		local stamina = tonumber(LocalPlayer:GetAttribute("Stamina"))
+		if stamina ~= nil and stamina < CrankMinStamina then
+			return false
+		end
+	end
+	return true
+end
+
+local function isCrankGeneratorPrompt(prompt)
+	if not prompt or not prompt.Parent or not prompt.Enabled then
+		return false, false
+	end
+	if isInsidePlayerCharacter(prompt) then
+		return false, false
+	end
+
+	local curr = prompt.Parent
+	local depth = 0
+	while curr and curr ~= Workspace and depth < 3 do
+		if string.find(curr.Name, "FuelStorage_Cranker", 1, true) then
+			local isUpgraded = string.find(curr.Name, "Upgraded", 1, true) ~= nil
+			return true, isUpgraded
+		end
+		curr = curr.Parent
+		depth = depth + 1
+	end
+
+	local combined = string.lower(
+		(prompt.Name or "") .. " " .. (prompt.ActionText or "") .. " " .. (prompt.ObjectText or "")
+	)
+	if string.find(combined, "crank", 1, true) then
+		return true, false
+	end
+
+	return false, false
+end
+
+local function findCrankGeneratorTarget(character, rootPart)
+	if isCarryingTrash(character) or getCarryingBox(character) ~= nil then
+		return nil, nil, math.huge
+	end
+
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestUpgraded = false
+	local bestDist = math.huge
+
+	for prompt, _ in pairs(TrackedPrompts) do
+		local isMatch, isUpgraded = isCrankGeneratorPrompt(prompt)
+		if isMatch then
+			local pos = getPromptWorldPosition(prompt)
+			if pos and rootPart then
+				local dist = (pos - rootPart.Position).Magnitude
+				local maxDist = (prompt.MaxActivationDistance or 8) + 2
+				if AutoTeleport or dist <= maxDist then
+					local betterTier = isUpgraded and not bestUpgraded
+					local sameTierCloser = (isUpgraded == bestUpgraded) and (dist < bestDist)
+					if betterTier or sameTierCloser then
+						bestUpgraded = isUpgraded
+						bestDist = dist
+						bestPrompt = prompt
+						bestCF = getCleanWorkCFrame(prompt)
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestCF, bestDist
+end
+
+local function runAutoStartCrankStep(character, rootPart)
+	if not AutoStartCrank or CrankSessionId ~= nil or not needsElectricityCrank() then
+		return false
+	end
+
+	local prompt, workCF = findCrankGeneratorTarget(character, rootPart)
+	if not prompt or not workCF then
+		return false
+	end
+
+	updateStatusUI("Memulai Crank Generator")
+	teleportIfAllowed(rootPart, workCF, 5)
+	if safeFirePrompt(prompt) then
+		CrankStartCooldown = os.clock() + 1.5
+		task.wait(0.25)
+		return true
+	end
+
+	return false
+end
+
+---------------------------------------
+-- PRODUCT HANDLER INTEGRATION (CHECKOUT, THIEF & BLOXBULL)
+---------------------------------------
+local function getMainRemote()
+	if not ReplicatedStorage then
+		return nil
+	end
+	return ReplicatedStorage:FindFirstChild("Remote")
+end
+
+local function onCheckoutMinigameEvent(action, payload)
+	if not Running or type(payload) ~= "table" then
+		return
+	end
+
+	if action == "Session" then
+		if payload.Register ~= nil and payload.Id ~= nil then
+			CheckoutSessionId = payload.Id
+			CheckoutActiveRegister = payload.Register
+			CheckoutSessionBypass = payload.Bypass == true
+			CheckoutIsIdle = false
+			CheckoutIdleSince = nil
+			CheckoutStopRequestedAt = 0
+			CheckoutCycle = nil
+			LastCheckoutAttemptSeq = 0
+			if AutoCashier then
+				CheckoutAutoManaged = true
+			end
+		end
+	elseif action == "Cycle" then
+		if payload.Id == CheckoutSessionId then
+			CheckoutIsIdle = false
+			CheckoutIdleSince = nil
+			CheckoutCycle = payload
+		end
+	elseif action == "Result" then
+		if payload.Id == CheckoutSessionId then
+			CheckoutCycle = nil
+			if payload.Hit == true then
+				Stats.Checkout = Stats.Checkout + 1
+				updateStatusUI("Scanning Checkout")
+			end
+		end
+	elseif action == "Idle" then
+		if payload.Id == CheckoutSessionId then
+			CheckoutIsIdle = true
+			CheckoutCycle = nil
+			if CheckoutIdleSince == nil then
+				CheckoutIdleSince = os.clock()
+			end
+		end
+	elseif action == "CancelCycle" then
+		if payload.Id == CheckoutSessionId then
+			CheckoutCycle = nil
+		end
+	elseif action == "End" then
+		if payload.Id == nil or payload.Id == CheckoutSessionId then
+			CheckoutSessionId = nil
+			CheckoutActiveRegister = nil
+			CheckoutSessionBypass = false
+			CheckoutIsIdle = false
+			CheckoutIdleSince = nil
+			CheckoutStopRequestedAt = 0
+			CheckoutAutoManaged = false
+			CheckoutCycle = nil
+			LastCheckoutAttemptSeq = 0
+		end
+	end
+end
+
+local function ensureCheckoutMinigameRemoteBound()
+	if CheckoutMinigameRemote and CheckoutMinigameRemote.Parent then
+		return CheckoutMinigameRemote
+	end
+	if not ReplicatedStorage then
+		return nil
+	end
+	local ph = ReplicatedStorage:FindFirstChild("ProductHandler", true)
+	local mg = ph and ph:FindFirstChild("Minigame")
+	local remote = mg and mg:FindFirstChild("MinigameRemote")
+	if remote and remote:IsA("RemoteEvent") then
+		CheckoutMinigameRemote = remote
+		trackConnection(remote.OnClientEvent:Connect(onCheckoutMinigameEvent))
+		return remote
+	end
+	return nil
+end
+
+local function stepAutoCheckoutMinigame()
+	if not Running or not AutoCashier or AutoFarmPaused or not CheckoutSessionId or CheckoutSessionBypass or not CheckoutCycle or not CheckoutMinigameRemote then
+		return
+	end
+
+	local cycle = CheckoutCycle
+	if LastCheckoutAttemptSeq == cycle.Sequence then
+		return
+	end
+
+	local hitStart = tonumber(cycle.HitStart)
+	local hitEnd = tonumber(cycle.HitEnd)
+	if not hitStart or not hitEnd or hitEnd <= hitStart then
+		return
+	end
+
+	local now = Workspace:GetServerTimeNow()
+	local center = (hitStart + hitEnd) * 0.5
+	if now >= center and now <= hitEnd then
+		LastCheckoutAttemptSeq = cycle.Sequence
+		pcall(function()
+			CheckoutMinigameRemote:FireServer("Attempt", CheckoutSessionId, cycle.Sequence, now)
+		end)
+	end
+end
+
+ensureCheckoutMinigameRemoteBound()
+if RunService and RunService.Heartbeat then
+	trackConnection(RunService.Heartbeat:Connect(stepAutoCheckoutMinigame))
+end
+
+local function stopCheckoutSession(force)
+	if not CheckoutSessionId then
+		return false
+	end
+	local now = os.clock()
+	if not force and (now - CheckoutStopRequestedAt) < 0.6 then
+		return false
+	end
+	CheckoutStopRequestedAt = now
+
+	local mainRemote = getMainRemote()
+	if mainRemote and mainRemote.FireServer then
+		pcall(function()
+			mainRemote:FireServer("StopScanning", CheckoutSessionId)
+		end)
+		return true
+	elseif CheckoutMinigameRemote and CheckoutMinigameRemote.FireServer then
+		pcall(function()
+			CheckoutMinigameRemote:FireServer("Stop", CheckoutSessionId)
+		end)
+		return true
+	end
+	return false
+end
+
+local function isValidWaitingItem(item, customersFolder)
+	if not item or not item.Parent then
+		return false
+	end
+	if item:GetAttribute("Abandoned") == true then
+		return false
+	end
+	local cid = item:GetAttribute("CustomerId")
+	if cid ~= nil then
+		if not customersFolder then
+			return false
+		end
+		local cust = customersFolder:FindFirstChild(tostring(cid))
+		if not cust or cust:GetAttribute("Stealing") == true then
+			return false
+		end
+	end
+	return true
+end
+
+local function countPendingRegisterItems(reg)
+	if not reg or not reg.Parent then
+		return 0
+	end
+	local itemsFolder = reg:FindFirstChild("Items")
+	if not itemsFolder then
+		return 0
+	end
+	local misc = Workspace:FindFirstChild("Misc")
+	local customersFolder = misc and misc:FindFirstChild("Customers")
+	local count = 0
+	for _, item in ipairs(itemsFolder:GetChildren()) do
+		if isValidWaitingItem(item, customersFolder) then
+			count = count + 1
+		end
+	end
+	return count
+end
+
+local function isRealRegisterAvailable(reg, ignoreInUse)
+	if not reg or not reg.Parent or not reg:IsDescendantOf(Workspace) then
+		return false, nil, nil
+	end
+	if string.match(reg.Name, "^Checkout_") == nil then
+		return false, nil, nil
+	end
+	if reg:GetAttribute("Broken") == true or reg:GetAttribute("PowerPowered") ~= true or reg:GetAttribute("PowerEnabled") ~= true then
+		return false, nil, nil
+	end
+	if not ignoreInUse and reg:GetAttribute("InUse") == true then
+		return false, nil, nil
+	end
+	local regRoot = reg:FindFirstChild("Root")
+	local promptHolder = regRoot and regRoot:FindFirstChild("Prompt")
+	local startPrompt = promptHolder and promptHolder:FindFirstChild("StartScanning")
+	if not startPrompt or not startPrompt:IsA("ProximityPrompt") or not startPrompt.Enabled then
+		return false, nil, nil
+	end
+	return true, startPrompt, regRoot
+end
+
+local function findRealCheckoutTarget(character, rootPart, excludeReg)
+	if isCarryingTrash(character) then
+		return nil, nil, nil
+	end
+
+	local tagged = getTaggedSafe("Checkout")
+	if #tagged == 0 then
+		return nil, nil, nil
+	end
+
+	local bestReg = nil
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestDist = math.huge
+
+	for _, reg in ipairs(tagged) do
+		if reg ~= excludeReg and countPendingRegisterItems(reg) > 0 then
+			local ok, startPrompt, regRoot = isRealRegisterAvailable(reg, false)
+			if ok then
+				local pos = getPromptWorldPosition(startPrompt)
+				if pos and rootPart then
+					local dist = (pos - rootPart.Position).Magnitude
+					local maxDist = math.max(12, (startPrompt.MaxActivationDistance or 7) + 3)
+					if AutoTeleport or dist <= maxDist then
+						if dist < bestDist then
+							local workAtt = regRoot:FindFirstChild("WorkPosition")
+							bestDist = dist
+							bestReg = reg
+							bestPrompt = startPrompt
+							bestCF = getWorkCFrame(workAtt, pos)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestReg, bestPrompt, bestCF
+end
+
+local function findStealingCustomer(rootPart)
+	local misc = Workspace:FindFirstChild("Misc")
+	local customers = misc and misc:FindFirstChild("Customers")
+	if not customers then
+		return nil, nil, math.huge
+	end
+
+	local now = os.clock()
+	local bestThief = nil
+	local bestRoot = nil
+	local bestDist = math.huge
+
+	for _, cust in ipairs(customers:GetChildren()) do
+		if cust:IsA("Model") and cust:GetAttribute("Stealing") == true then
+			local cd = ThiefCooldown[cust]
+			if not cd or now >= cd then
+				local thiefRoot = cust.PrimaryPart or cust:FindFirstChild("HumanoidRootPart")
+				if thiefRoot and rootPart then
+					local dist = (thiefRoot.Position - rootPart.Position).Magnitude
+					if AutoTeleport or dist <= 12 then
+						if dist < bestDist then
+							bestDist = dist
+							bestThief = cust
+							bestRoot = thiefRoot
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestThief, bestRoot, bestDist
+end
+
+local function runStopThiefStep(character, rootPart)
+	if isCarryingTrash(character) then
+		return false
+	end
+
+	local thief, thiefRoot = findStealingCustomer(rootPart)
+	if not thief or not thiefRoot then
+		return false
+	end
+
+	updateStatusUI("Menangkap Pencuri (StopThief)")
+	teleportIfAllowed(rootPart, CFrame.new(thiefRoot.Position + Vector3.new(0, 2, 0)), 6)
+	if not isWithinDistance(rootPart, thiefRoot.Position, 12) then
+		return false
+	end
+
+	local fired = false
+	local thiefPrompt = thief:FindFirstChild("StopThief", true)
+	if thiefPrompt and thiefPrompt:IsA("ProximityPrompt") and thiefPrompt.Enabled then
+		fired = safeFirePrompt(thiefPrompt)
+	else
+		local mainRemote = getMainRemote()
+		if mainRemote and mainRemote.FireServer then
+			local ok = pcall(function()
+				mainRemote:FireServer("StopThief", thief)
+			end)
+			fired = ok
+		end
+	end
+
+	if fired then
+		ThiefCooldown[thief] = os.clock() + 3
+		Stats.Thief = Stats.Thief + 1
+		updateStatusUI("Pencuri Tertangkap!")
+		task.wait(0.2)
+		return true
+	end
+
+	return false
+end
+
+local function needsBloxBull()
+	if os.clock() < BloxBullCooldown then
+		return false
+	end
+	local stamina = LocalPlayer and tonumber(LocalPlayer:GetAttribute("Stamina"))
+	if stamina == nil or stamina > BloxBullMinStamina then
+		return false
+	end
+	local dynamic = Workspace:FindFirstChild("Dynamic")
+	local vendors = dynamic and dynamic:FindFirstChild("Vendors")
+	if vendors then
+		local avail = tonumber(vendors:GetAttribute("Available"))
+		if avail ~= nil and avail <= 0 then
+			return false
+		end
+	end
+	return true
+end
+
+local function findBloxBullVendor(character, rootPart)
+	if isCarryingTrash(character) then
+		return nil, nil, math.huge
+	end
+
+	local bestPrompt = nil
+	local bestCF = nil
+	local bestDist = math.huge
+
+	for prompt, _ in pairs(TrackedPrompts) do
+		if prompt and prompt.Parent and prompt.Enabled and prompt.Name == "BuyBloxBull" then
+			local model = prompt:FindFirstAncestorOfClass("Model")
+			if not model or model:GetAttribute("InUse") ~= true then
+				local pos = getPromptWorldPosition(prompt)
+				if pos and rootPart then
+					local dist = (pos - rootPart.Position).Magnitude
+					local maxDist = (prompt.MaxActivationDistance or 8) + 3
+					if AutoTeleport or dist <= maxDist then
+						if dist < bestDist then
+							local mRoot = model and model:FindFirstChild("Root")
+							local workAtt = mRoot and mRoot:FindFirstChild("WorkPosition")
+							bestDist = dist
+							bestPrompt = prompt
+							bestCF = getWorkCFrame(workAtt, pos)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestCF, bestDist
+end
+
+local function runBloxBullStep(character, rootPart)
+	if not AutoBuyBloxBull or not needsBloxBull() then
+		return false
+	end
+
+	local prompt, workCF = findBloxBullVendor(character, rootPart)
+	if not prompt or not workCF then
+		return false
+	end
+
+	updateStatusUI("Minum BloxBull (Isi Stamina)")
+	teleportIfAllowed(rootPart, workCF, 5)
+	if safeFirePrompt(prompt) then
+		BloxBullCooldown = os.clock() + 8
+		task.wait(0.25)
+		return true
+	end
+
+	return false
+end
+
+---------------------------------------
+-- ESP / HIGHLIGHT MANAGER (<= 25)
+---------------------------------------
+local function clearHighlights()
+	for adornee, hl in pairs(ActiveHighlights) do
+		pcall(function()
+			if hl and hl.Destroy then
+				hl:Destroy()
+			end
+		end)
+		ActiveHighlights[adornee] = nil
+	end
+end
+
+local function refreshHighlights()
+	if not Running or not EspEnabled then
+		clearHighlights()
+		return
+	end
+
+	local character, _, rootPart = getCharacterParts()
+	local origin = rootPart and rootPart.Position or nil
+
+	local candidates = {}
+	local seenAdornee = {}
+
+	local function addCandidate(adornee, category, worldPos)
+		if not adornee or not adornee.Parent or seenAdornee[adornee] then
+			return
+		end
+		seenAdornee[adornee] = true
+		local dist = 0
+		if origin and worldPos then
+			dist = (worldPos - origin).Magnitude
+		end
+		table.insert(candidates, {
+			adornee = adornee,
+			category = category,
+			dist = dist,
+		})
+	end
+
+	-- 1. Checkout ESP (Green)
+	if EspCategories.checkout then
+		for _, reg in ipairs(getTaggedSafe("Checkout")) do
+			if reg and reg.Parent and reg:IsDescendantOf(Workspace) and reg:GetAttribute("Broken") ~= true and countPendingRegisterItems(reg) > 0 then
+				local pos = nil
+				pcall(function()
+					pos = reg:GetPivot().Position
+				end)
+				addCandidate(reg, "checkout", pos)
+			end
+		end
+	end
+
+	-- 2. Pump & Repair ESP (Orange)
+	if EspCategories.pump then
+		for _, car in ipairs(getTaggedSafe("RefuelingCar")) do
+			if car and car.Parent and car:IsDescendantOf(Workspace) then
+				local lid = car:FindFirstChild("Lid")
+				local pFinish = lid and lid:FindFirstChild("FinishFuel")
+				local pRefuel = lid and lid:FindFirstChild("Refuel")
+				local p = nil
+				if pFinish and pFinish:IsA("ProximityPrompt") and pFinish.Enabled then
+					p = pFinish
+				elseif pRefuel and pRefuel:IsA("ProximityPrompt") and pRefuel.Enabled then
+					p = pRefuel
+				end
+				if p then
+					addCandidate(car, "pump", getPromptWorldPosition(p))
+				end
+			end
+		end
+		for _, pump in ipairs(getTaggedSafe("FuelPump")) do
+			if pump and pump.Parent and pump:IsDescendantOf(Workspace) and pump:GetAttribute("Broken") == true then
+				local p = pump:FindFirstChild("RepairPump", true)
+				if p and p:IsA("ProximityPrompt") and p.Enabled then
+					addCandidate(pump, "pump", getPromptWorldPosition(p))
+				end
+			end
+		end
+	end
+
+	-- 3. Clean, TrashBin, Dumpster & Windshield ESP (Red)
+	if EspCategories.clean then
+		for prompt, _ in pairs(TrackedPrompts) do
+			if isCleanPromptValid(prompt) then
+				addCandidate(getPromptAdornee(prompt), "clean", getPromptWorldPosition(prompt))
+			end
+		end
+		for _, bin in ipairs(getTaggedSafe("TrashBin")) do
+			if bin and bin.Parent and bin:IsDescendantOf(Workspace) then
+				local stateVal = tonumber(bin:GetAttribute("State")) or 0
+				local binRoot = bin:FindFirstChild("Root")
+				local p = binRoot and binRoot:FindFirstChild("EmptyTrashbin")
+				if not bin:GetAttribute("IsEmptying") and stateVal >= 0.2 and p and p:IsA("ProximityPrompt") and p.Enabled then
+					addCandidate(bin, "clean", getPromptWorldPosition(p))
+				end
+			end
+		end
+		if isCarryingTrash(character) then
+			for _, dumpster in ipairs(getTaggedSafe("Dumpster")) do
+				if dumpster and dumpster.Parent and dumpster:IsDescendantOf(Workspace) and not dumpster:GetAttribute("InUse") then
+					local p = dumpster:FindFirstChild("ThrowTrashbag", true)
+					if p and p:IsA("ProximityPrompt") and p.Enabled then
+						addCandidate(dumpster, "clean", getPromptWorldPosition(p))
+					end
+				end
+			end
+		end
+		for _, car in ipairs(getTaggedSafe("RefuelingCar")) do
+			if car and car.Parent and car:IsDescendantOf(Workspace) and not car:GetAttribute("WindshieldWashed") then
+				local washWin = car:FindFirstChild("WashWindow", true)
+				local p = washWin and washWin:FindFirstChild("CleanWindshield")
+				if p and p:IsA("ProximityPrompt") and p.Enabled then
+					addCandidate(car, "clean", getPromptWorldPosition(p))
+				end
+			end
+		end
+		local misc = Workspace:FindFirstChild("Misc")
+		local customers = misc and misc:FindFirstChild("Customers")
+		if customers then
+			for _, cust in ipairs(customers:GetChildren()) do
+				if cust:IsA("Model") and cust:GetAttribute("Stealing") == true then
+					local tRoot = cust.PrimaryPart or cust:FindFirstChild("HumanoidRootPart")
+					addCandidate(cust, "clean", tRoot and tRoot.Position or nil)
+				end
+			end
+		end
+	end
+
+	-- 4. Restock Shelf & Box ESP (Blue)
+	if EspCategories.restock then
+		local neededProducts = {}
+		local shelves = getTaggedSafe("Shelf")
+		for _, shelf in ipairs(shelves) do
+			if shelf and shelf.Parent and shelf:IsDescendantOf(Workspace) and shelf:GetAttribute("Category") ~= "Garage" then
+				for _, child in ipairs(shelf:GetChildren()) do
+					if child:IsA("BasePart") and string.match(child.Name, "^Valid_") then
+						local prod = child:GetAttribute("CurrentProduct")
+						local amt = tonumber(child:GetAttribute("Amount")) or 0
+						local maxCap = tonumber(child:GetAttribute("Max")) or 0
+						if type(prod) == "string" and prod ~= "" and maxCap > 0 and amt < maxCap then
+							neededProducts[prod] = true
+							addCandidate(child, "restock", child.Position)
+						end
+					end
+				end
+			end
+		end
+		for _, tagName in ipairs({ "StorageBox", "DeliveryBox" }) do
+			for _, box in ipairs(getTaggedSafe(tagName)) do
+				if box and box.Parent and box:IsDescendantOf(Workspace) and box:GetAttribute("DisplayOnly") ~= true then
+					local content = box:GetAttribute("Content")
+					if neededProducts[content] and (tonumber(box:GetAttribute("Amount")) or 0) > 0 then
+						local pos = nil
+						pcall(function()
+							pos = box:GetPivot().Position
+						end)
+						addCandidate(box, "restock", pos)
+					end
+				end
+			end
+		end
+	end
+
+	table.sort(candidates, function(a, b)
+		return a.dist < b.dist
+	end)
+
+	local desired = {}
+	local limit = math.min(#candidates, MAX_HIGHLIGHTS)
+	for i = 1, limit do
+		local entry = candidates[i]
+		desired[entry.adornee] = entry.category
+	end
+
+	for adornee, hl in pairs(ActiveHighlights) do
+		if not desired[adornee] or not adornee.Parent or not hl or not hl.Parent then
+			pcall(function()
+				if hl and hl.Destroy then
+					hl:Destroy()
+				end
+			end)
+			ActiveHighlights[adornee] = nil
+		end
+	end
+
+	for adornee, category in pairs(desired) do
+		local color = ESP_COLORS[category]
+		local existing = ActiveHighlights[adornee]
+		if existing and existing.Parent then
+			if existing.FillColor ~= color then
+				existing.FillColor = color
+				existing.Name = "ZachESP_" .. category
+			end
+		else
+			local ok, hl = pcall(function()
+				local h = Instance.new("Highlight")
+				h.Name = "ZachESP_" .. category
+				h.FillColor = color
+				h.OutlineColor = Color3.fromRGB(255, 255, 255)
+				h.FillTransparency = 0.65
+				h.OutlineTransparency = 0.1
+				h.Adornee = adornee
+				h.Parent = adornee
+				return h
+			end)
+			if ok and hl then
+				ActiveHighlights[adornee] = hl
+			end
+		end
+	end
+end
+
+---------------------------------------
+-- CHECKOUT STEP (REAL PRODUCTHANDLER ONLY)
+---------------------------------------
+local function runCheckoutStep(character, rootPart)
+	if not AutoCashier or isCarryingTrash(character) or CheckoutSessionId ~= nil then
+		return false
+	end
+	if os.clock() < CheckoutStartCooldown then
+		return false
+	end
+
+	local realReg, startPrompt, workCF = findRealCheckoutTarget(character, rootPart, nil)
+	if not realReg or not startPrompt or not workCF then
+		return false
+	end
+
+	updateStatusUI("Menuju Kasir (" .. realReg.Name .. ")")
+	teleportIfAllowed(rootPart, workCF, 5)
+
+	if not Running or not AutoCashier or AutoFarmPaused or CheckoutSessionId ~= nil then
+		return false
+	end
+	if countPendingRegisterItems(realReg) <= 0 then
+		return false
+	end
+	local stillReady, freshPrompt = isRealRegisterAvailable(realReg, false)
+	if not stillReady or not freshPrompt then
+		return false
+	end
+
+	if safeFirePrompt(freshPrompt) then
+		CheckoutStartCooldown = os.clock() + 1.0
+		CheckoutAutoManaged = true
+		CheckoutIdleSince = nil
+		CheckoutStopRequestedAt = 0
+		updateStatusUI("Memulai Scan (" .. realReg.Name .. ")")
+		task.wait(0.25)
+		return true
+	end
+
+	return false
+end
+
+---------------------------------------
+-- UNIFIED PRIORITY SCHEDULER & ESP LOOPS
+---------------------------------------
+local function hasPendingStationWork(character, rootPart)
+	if AutoCashier and findRealCheckoutTarget(character, rootPart, CheckoutActiveRegister) ~= nil then
+		return true
+	end
+	if AutoClean and isCarryingTrash(character) then
+		return true
+	end
+	if AutoStopThief and findStealingCustomer(rootPart) ~= nil then
+		return true
+	end
+	if AutoBuyBloxBull and needsBloxBull() and findBloxBullVendor(character, rootPart) ~= nil then
+		return true
+	end
+	if AutoPump and (findFinishFuelTarget(rootPart) ~= nil or findRefuelTarget(character, rootPart) ~= nil) then
+		return true
+	end
+	if AutoRepairPump and findRepairPumpTarget(character, rootPart) ~= nil then
+		return true
+	end
+	if AutoWashWindshield and findWindshieldTarget(character, rootPart) ~= nil then
+		return true
+	end
+	if AutoClean and (findCleanTarget(character, rootPart) ~= nil or findTrashBinTarget(character, rootPart) ~= nil) then
+		return true
+	end
+	if AutoRestock and findShelfSurfaceNeedingStock(nil, rootPart) ~= nil then
+		return true
+	end
+	if AutoStartCrank and needsElectricityCrank() and findCrankGeneratorTarget(character, rootPart) ~= nil then
+		return true
+	end
+	return false
+end
+
+task.spawn(function()
+	while Running do
+		if AutoFarmPaused then
+			if CheckoutSessionId ~= nil and CheckoutAutoManaged then
+				stopCheckoutSession(false)
+			end
+			updateStatusUI("PAUSED (Tekan G untuk lanjut)")
+			task.wait(0.2)
+		elseif isStationTransitioning() then
+			updateStatusUI("Menunggu transisi stasiun...")
+			task.wait(0.3)
+		else
+			local character, humanoid, rootPart = getCharacterParts()
+			if not character or not humanoid or not rootPart then
+				updateStatusUI("Menunggu karakter...")
+				task.wait(0.25)
+			elseif humanoid.Sit then
+				updateStatusUI("Sedang duduk (berdiri untuk lanjut)")
+				task.wait(0.25)
+			else
+				if not CrankRemote then
+					ensureCrankRemoteBound()
+				end
+				if not CheckoutMinigameRemote then
+					ensureCheckoutMinigameRemoteBound()
+				end
+
+				-- Hybrid auto-exit from active Checkout session
+				local checkoutExitStatusShown = false
+				if CheckoutSessionId ~= nil then
+					if not AutoCashier then
+						if CheckoutAutoManaged then
+							stopCheckoutSession(false)
+							updateStatusUI("Auto Cashier Dimatikan -> Keluar Kasir")
+							checkoutExitStatusShown = true
+						end
+					else
+						CheckoutAutoManaged = true
+						local regBrokenOrDead = (CheckoutActiveRegister ~= nil) and (
+							not CheckoutActiveRegister.Parent
+							or CheckoutActiveRegister:GetAttribute("Broken") == true
+							or CheckoutActiveRegister:GetAttribute("PowerPowered") ~= true
+							or CheckoutActiveRegister:GetAttribute("PowerEnabled") ~= true
+						)
+						local curItems = CheckoutActiveRegister and countPendingRegisterItems(CheckoutActiveRegister) or 0
+						local isWaitingEmpty = CheckoutIsIdle or (curItems == 0 and CheckoutCycle == nil)
+
+						if regBrokenOrDead then
+							stopCheckoutSession(false)
+							updateStatusUI("Kasir Tidak Aktif -> Keluar Mode Kasir")
+							checkoutExitStatusShown = true
+						elseif isWaitingEmpty then
+							if CheckoutIdleSince == nil then
+								CheckoutIdleSince = os.clock()
+							end
+							local otherWork = hasPendingStationWork(character, rootPart)
+							local elapsed = os.clock() - CheckoutIdleSince
+							if otherWork then
+								stopCheckoutSession(false)
+								updateStatusUI("Keluar Kasir -> Pindah Tugas Lain")
+								checkoutExitStatusShown = true
+							elseif elapsed >= CheckoutIdleExitDelay then
+								stopCheckoutSession(false)
+								updateStatusUI("Kasir Kosong -> Keluar Mode Kasir")
+								checkoutExitStatusShown = true
+							else
+								local remaining = math.max(0, CheckoutIdleExitDelay - elapsed)
+								updateStatusUI(string.format("Kasir Kosong (Keluar %.1fs)", remaining))
+								checkoutExitStatusShown = true
+							end
+						else
+							CheckoutIdleSince = nil
+						end
+					end
+				end
+
+				local busy, busyReason = isPlayerBusy(rootPart)
+				if busy then
+					if not checkoutExitStatusShown then
+						updateStatusUI("Menunggu tugas selesai (" .. tostring(busyReason) .. ")")
+					end
+					task.wait(0.2)
+				else
+					local didWork = false
+
+					-- Priority 0: Hand-Free Guard (dispose trash before other tasks)
+					if AutoClean and isCarryingTrash(character) then
+						local trashAmt = tonumber(character:GetAttribute("CarryingTrash_Amount")) or 1
+						if trashAmt >= 2 or not findTrashBinTarget(character, rootPart) then
+							didWork = runDisposeTrashStep(character, rootPart)
+						end
+					end
+
+					-- Priority 0.5: Catch stealing customers
+					if not didWork and AutoStopThief then
+						didWork = runStopThiefStep(character, rootPart)
+					end
+
+					-- Priority 0.75: Drink BloxBull when stamina is low
+					if not didWork and AutoBuyBloxBull then
+						didWork = runBloxBullStep(character, rootPart)
+					end
+
+					-- Priority 1: Checkout (only when customer is waiting)
+					if not didWork and AutoCashier then
+						didWork = runCheckoutStep(character, rootPart)
+					end
+
+					-- Priority 2: FuelHandler (FinishFuel -> Refuel -> RepairPump -> WashWindshield)
+					if not didWork and AutoPump then
+						didWork = runPumpStep(character, rootPart)
+					end
+					if not didWork and AutoRepairPump then
+						didWork = runRepairPumpStep(character, rootPart)
+					end
+					if not didWork and AutoWashWindshield then
+						didWork = runWindshieldStep(character, rootPart)
+					end
+
+					-- Priority 3: JanitorHandler (Clean / TrashBin / Dumpster)
+					if not didWork and AutoClean then
+						didWork = runJanitorStep(character, rootPart)
+					end
+
+					-- Priority 4: DeliveryAndHandling (2-Step Restock)
+					if not didWork and AutoRestock then
+						didWork = runRestockStep(character, rootPart)
+					end
+
+					-- Priority 5: Auto Start Crank Generator
+					if not didWork and AutoStartCrank then
+						didWork = runAutoStartCrankStep(character, rootPart)
+					end
+
+					-- Free Standby (no forced teleport to kasir)
+					if not didWork then
+						updateStatusUI("Idle / Standby")
+						task.wait(0.15)
+					end
+				end
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	while Running do
+		if EspEnabled then
+			refreshHighlights()
+		end
+		task.wait(0.5)
+	end
+end)
+
+---------------------------------------
+-- CHARACTER & ANTI-AFK CONNECTIONS
+---------------------------------------
+trackConnection(LocalPlayer.CharacterAdded:Connect(function(character)
+	if not Running then
+		return
+	end
+	local humanoid = character:WaitForChild("Humanoid", 5)
+	if humanoid then
+		humanoid.WalkSpeed = CurrentWalkSpeed
+	end
+end))
+
+trackConnection(LocalPlayer.Idled:Connect(function()
+	if Running and AntiAfkEnabled then
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end
+end))
+
+---------------------------------------
+-- DEBUG PROMPT SCANNER
+---------------------------------------
+local function runDebugPromptScan()
+	local counts = {
+		checkout = 0,
+		pump = 0,
+		clean = 0,
+		restock = 0,
+		unmatched = 0,
+	}
+	local total = 0
+	local enabledCount = 0
+	local reportLines = {}
+	local unmatchedSamples = {}
+
+	local rootPart = getCharacterRootPart()
+	local origin = rootPart and rootPart.Position or nil
+
+	for prompt, _ in pairs(TrackedPrompts) do
+		if prompt and prompt.Parent then
+			total = total + 1
+			if prompt.Enabled then
+				enabledCount = enabledCount + 1
+			end
+
+			local tag
+			if isInsidePlayerCharacter(prompt) then
+				tag = "player"
+			else
+				tag = classifyPrompt(prompt) or "unmatched"
+			end
+
+			if counts[tag] ~= nil then
+				counts[tag] = counts[tag] + 1
+			end
+
+			local distStr = "?"
+			local pos = getPromptWorldPosition(prompt)
+			if origin and pos then
+				distStr = string.format("%.1f", (pos - origin).Magnitude)
+			end
+
+			local fullName = prompt.Name
+			pcall(function()
+				fullName = prompt:GetFullName()
+			end)
+
+			local line = string.format(
+				"[%s] Enabled=%s | Dist=%s | MaxDist=%s | Action=%q | Object=%q | Path=%s",
+				string.upper(tag),
+				tostring(prompt.Enabled),
+				distStr,
+				tostring(prompt.MaxActivationDistance),
+				tostring(prompt.ActionText or ""),
+				tostring(prompt.ObjectText or ""),
+				tostring(fullName)
+			)
+			table.insert(reportLines, line)
+			print(line)
+
+			if tag == "unmatched" and prompt.Enabled and #unmatchedSamples < 5 then
+				table.insert(
+					unmatchedSamples,
+					string.format("- %s (Action: %q, Object: %q)", tostring(prompt.Parent.Name), tostring(prompt.ActionText or ""), tostring(prompt.ObjectText or ""))
+				)
+			end
+		end
+	end
+
+	local summary = string.format(
+		"Total: %d (Aktif: %d)\nCheckout: %d | Pump: %d | Clean: %d | Restock: %d | Unmatched: %d",
+		total,
+		enabledCount,
+		counts.checkout,
+		counts.pump,
+		counts.clean,
+		counts.restock,
+		counts.unmatched
+	)
+	if #unmatchedSamples > 0 then
+		summary = summary .. "\n\nContoh Unmatched Aktif:\n" .. table.concat(unmatchedSamples, "\n")
+	end
+
+	if DebugResultParagraph and DebugResultParagraph.Set then
+		pcall(function()
+			DebugResultParagraph:Set({
+				Title = "Hasil Scan Terakhir",
+				Content = summary,
+			})
+		end)
+	end
+
+	local copied = false
+	if type(setclipboard) == "function" then
+		copied = pcall(setclipboard, summary .. "\n\n--- DETAIL ---\n" .. table.concat(reportLines, "\n"))
+	end
+
+	if Rayfield and Rayfield.Notify then
+		Rayfield:Notify({
+			Title = "Prompt Scanner",
+			Content = string.format("Ditemukan %d prompt (%d aktif).%s", total, enabledCount, copied and " Disalin ke clipboard." or " Cek console F9."),
+			Duration = 4,
+		})
+	end
+end
+
+---------------------------------------
+-- FULL CLEANUP (DELETE GUI)
+---------------------------------------
+local function fullCleanup()
+	if CheckoutSessionId ~= nil and CheckoutAutoManaged then
+		stopCheckoutSession(true)
+	end
+	Running = false
+	AutoCashier = false
+	AutoPump = false
+	AutoRepairPump = false
+	AutoWashWindshield = false
+	AutoClean = false
+	AutoRestock = false
+	AutoCrankMinigame = false
+	AutoStartCrank = false
+	AutoStopThief = false
+	AutoBuyBloxBull = false
+	CrankSessionId = nil
+	CrankCyclePacket = nil
+	LastCrankTappedCycle = 0
+	CrankRemote = nil
+	CheckoutSessionId = nil
+	CheckoutActiveRegister = nil
+	CheckoutSessionBypass = false
+	CheckoutIsIdle = false
+	CheckoutIdleSince = nil
+	CheckoutStopRequestedAt = 0
+	CheckoutStartCooldown = 0
+	CheckoutAutoManaged = false
+	CheckoutCycle = nil
+	LastCheckoutAttemptSeq = 0
+	CheckoutMinigameRemote = nil
+	ThiefCooldown = {}
+	EspEnabled = false
+	AutoFarmPaused = false
+	WindshieldAttemptCooldown = {}
+
+	for _, conn in ipairs(Connections) do
+		pcall(function()
+			if conn and conn.Disconnect then
+				conn:Disconnect()
+			end
+		end)
+	end
+	Connections = {}
+
+	restoreAllPrompts()
+	clearHighlights()
+
+	local character = LocalPlayer and LocalPlayer.Character
+	if character then
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			pcall(function()
+				humanoid.WalkSpeed = 16
+			end)
+		end
+	end
+
+	if Rayfield and Rayfield.Destroy then
+		pcall(function()
+			Rayfield:Destroy()
+		end)
+	end
+end
+
+---------------------------------------
+-- RAYFIELD UI (4 TABS)
+---------------------------------------
+Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+Window = Rayfield:CreateWindow({
+	Name = "Zach's Service Station",
+	LoadingTitle = "Zach's Service Station",
+	LoadingSubtitle = "Auto Farm & Utility",
+	ConfigurationSaving = {
+		Enabled = true,
+		FolderName = CONFIG_FOLDER,
+		FileName = "MainConfig",
+	},
+})
+
+-- TAB 1: CHECKOUT
+local CheckoutTab = Window:CreateTab("Checkout", 4483362458)
+
+CheckoutTab:CreateSection("Status & Statistik")
+StatusParagraph = CheckoutTab:CreateParagraph({
+	Title = "Status & Statistik",
+	Content = "Status: Standby\nCheckout: 0 | Pump: 0 | Clean: 0 | Restock: 0 | Crank: 0 | Thief: 0 (Total: 0)",
+})
+
+CheckoutTab:CreateButton({
+	Name = "Reset Counter",
+	Callback = function()
+		Stats.Checkout = 0
+		Stats.Pump = 0
+		Stats.Clean = 0
+		Stats.Restock = 0
+		Stats.Crank = 0
+		Stats.Thief = 0
+		LastStatusRender = ""
+		updateStatusUI()
+	end,
+})
+
+CheckoutTab:CreateSection("Auto Cashier")
+AutoCashierToggle = CheckoutTab:CreateToggle({
+	Name = "Auto Cashier (Teleport + Auto Scan + Auto Exit)",
+	CurrentValue = false,
+	Flag = "AutoCashierToggle",
+	Callback = function(Value)
+		AutoCashier = Value
+		if not AutoCashier and CheckoutSessionId ~= nil and CheckoutAutoManaged then
+			stopCheckoutSession(true)
+			updateStatusUI("Auto Cashier Dimatikan -> Keluar Kasir")
+		end
+	end,
+})
+
+CheckoutTab:CreateSlider({
+	Name = "Idle Exit Delay",
+	Range = { 0, 5 },
+	Increment = 0.25,
+	Suffix = "sec",
+	CurrentValue = 1.5,
+	Flag = "CheckoutIdleExitSlider",
+	Callback = function(Value)
+		CheckoutIdleExitDelay = Value
+	end,
+})
+
+-- TAB 2: STATION AUTO
+local StationTab = Window:CreateTab("Station Auto", 4483362458)
+
+StationTab:CreateSection("Pergerakan & Timing")
+StationTab:CreateToggle({
+	Name = "Auto Teleport",
+	CurrentValue = true,
+	Flag = "AutoTeleportToggle",
+	Callback = function(Value)
+		AutoTeleport = Value
+	end,
+})
+
+StationTab:CreateSlider({
+	Name = "Station Action Delay",
+	Range = { 0, 3 },
+	Increment = 0.05,
+	Suffix = "sec",
+	CurrentValue = 0.35,
+	Flag = "StationDelaySlider",
+	Callback = function(Value)
+		StationDelay = Value
+	end,
+})
+
+StationTab:CreateSection("Tugas Stasiun (Prioritas: Checkout > Pump > Clean > Restock)")
+StationTab:CreateToggle({
+	Name = "Auto Pump Gas",
+	CurrentValue = false,
+	Flag = "AutoPumpToggle",
+	Callback = function(Value)
+		AutoPump = Value
+	end,
+})
+
+StationTab:CreateToggle({
+	Name = "Auto Repair Pump",
+	CurrentValue = false,
+	Flag = "AutoRepairPumpToggle",
+	Callback = function(Value)
+		AutoRepairPump = Value
+	end,
+})
+
+StationTab:CreateToggle({
+	Name = "Auto Wash Windshield",
+	CurrentValue = false,
+	Flag = "AutoWindshieldToggle",
+	Callback = function(Value)
+		AutoWashWindshield = Value
+	end,
+})
+
+StationTab:CreateToggle({
+	Name = "Auto Clean, Trash & Dumpster",
+	CurrentValue = false,
+	Flag = "AutoCleanToggle",
+	Callback = function(Value)
+		AutoClean = Value
+	end,
+})
+
+StationTab:CreateToggle({
+	Name = "Auto Restock Rak (2-Tahap)",
+	CurrentValue = false,
+	Flag = "AutoRestockToggle",
+	Callback = function(Value)
+		AutoRestock = Value
+	end,
+})
+
+StationTab:CreateToggle({
+	Name = "Auto Stop Thief (Tangkap Pencuri)",
+	CurrentValue = false,
+	Flag = "AutoStopThiefToggle",
+	Callback = function(Value)
+		AutoStopThief = Value
+	end,
+})
+
+StationTab:CreateSection("Crank Generator (Listrik)")
+StationTab:CreateToggle({
+	Name = "Auto Perfect Crank (Minigame)",
+	CurrentValue = false,
+	Flag = "AutoCrankMinigameToggle",
+	Callback = function(Value)
+		AutoCrankMinigame = Value
+	end,
+})
+
+StationTab:CreateToggle({
+	Name = "Auto Start Crank (Saat Listrik Rendah)",
+	CurrentValue = false,
+	Flag = "AutoStartCrankToggle",
+	Callback = function(Value)
+		AutoStartCrank = Value
+	end,
+})
+
+StationTab:CreateSlider({
+	Name = "Crank Power Threshold",
+	Range = { 10, 95 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 80,
+	Flag = "CrankThresholdSlider",
+	Callback = function(Value)
+		CrankStartThreshold = Value / 100
+	end,
+})
+
+-- TAB 3: PLAYER & ESP
+local PlayerTab = Window:CreateTab("Player & ESP", 4483362458)
+
+PlayerTab:CreateSection("Karakter & Utility")
+PlayerTab:CreateSlider({
+	Name = "WalkSpeed",
+	Range = { 16, 200 },
+	Increment = 1,
+	Suffix = "Speed",
+	CurrentValue = 16,
+	Flag = "SpeedSlider",
+	Callback = function(Value)
+		CurrentWalkSpeed = Value
+		local character = LocalPlayer and LocalPlayer.Character
+		if character then
+			local humanoid = character:FindFirstChildOfClass("Humanoid")
+			if humanoid then
+				humanoid.WalkSpeed = CurrentWalkSpeed
+			end
+		end
+	end,
+})
+
+PlayerTab:CreateToggle({
+	Name = "Instant ProximityPrompt",
+	CurrentValue = false,
+	Flag = "PromptToggle",
+	Callback = function(Value)
+		PromptEnabled = Value
+		applyInstantPrompts()
+	end,
+})
+
+PlayerTab:CreateToggle({
+	Name = "Anti-AFK",
+	CurrentValue = true,
+	Flag = "AntiAfkToggle",
+	Callback = function(Value)
+		AntiAfkEnabled = Value
+	end,
+})
+
+PlayerTab:CreateToggle({
+	Name = "Auto Drink BloxBull (Stamina)",
+	CurrentValue = false,
+	Flag = "AutoBloxBullToggle",
+	Callback = function(Value)
+		AutoBuyBloxBull = Value
+	end,
+})
+
+PlayerTab:CreateSlider({
+	Name = "BloxBull Stamina Threshold",
+	Range = { 10, 80 },
+	Increment = 5,
+	Suffix = "Stamina",
+	CurrentValue = 25,
+	Flag = "BloxBullStaminaSlider",
+	Callback = function(Value)
+		BloxBullMinStamina = Value
+	end,
+})
+
+PlayerTab:CreateSection("Visuals / ESP (Maks. 25 Highlight)")
+PlayerTab:CreateToggle({
+	Name = "Aktifkan ESP Highlight",
+	CurrentValue = false,
+	Flag = "EspMasterToggle",
+	Callback = function(Value)
+		EspEnabled = Value
+		if EspEnabled then
+			refreshHighlights()
+		else
+			clearHighlights()
+		end
+	end,
+})
+
+PlayerTab:CreateToggle({
+	Name = "ESP Checkout (Hijau)",
+	CurrentValue = true,
+	Flag = "EspCheckoutToggle",
+	Callback = function(Value)
+		EspCategories.checkout = Value
+		if EspEnabled then
+			refreshHighlights()
+		end
+	end,
+})
+
+PlayerTab:CreateToggle({
+	Name = "ESP Pump Gas (Oranye)",
+	CurrentValue = true,
+	Flag = "EspPumpToggle",
+	Callback = function(Value)
+		EspCategories.pump = Value
+		if EspEnabled then
+			refreshHighlights()
+		end
+	end,
+})
+
+PlayerTab:CreateToggle({
+	Name = "ESP Clean / Trash (Merah)",
+	CurrentValue = true,
+	Flag = "EspCleanToggle",
+	Callback = function(Value)
+		EspCategories.clean = Value
+		if EspEnabled then
+			refreshHighlights()
+		end
+	end,
+})
+
+PlayerTab:CreateToggle({
+	Name = "ESP Restock (Biru)",
+	CurrentValue = true,
+	Flag = "EspRestockToggle",
+	Callback = function(Value)
+		EspCategories.restock = Value
+		if EspEnabled then
+			refreshHighlights()
+		end
+	end,
+})
+
+-- TAB 4: SETTINGS & DEBUG
+local SettingsTab = Window:CreateTab("Settings & Debug", 4483362458)
+
+SettingsTab:CreateSection("Keybinds")
+SettingsTab:CreateKeybind({
+	Name = "Toggle Auto Cashier",
+	CurrentKeybind = "F",
+	HoldToInteract = false,
+	Flag = "AutoCashierKeybind",
+	Callback = function()
+		if AutoCashierToggle and AutoCashierToggle.Set then
+			AutoCashierToggle:Set(not AutoCashier)
+		else
+			AutoCashier = not AutoCashier
+		end
+	end,
+})
+
+SettingsTab:CreateKeybind({
+	Name = "Pause / Resume Semua Auto Farm",
+	CurrentKeybind = "G",
+	HoldToInteract = false,
+	Flag = "PauseAllKeybind",
+	Callback = function()
+		AutoFarmPaused = not AutoFarmPaused
+		if AutoFarmPaused then
+			if CheckoutSessionId ~= nil and CheckoutAutoManaged then
+				stopCheckoutSession(true)
+			end
+			updateStatusUI("PAUSED (Tekan G untuk lanjut)")
+		else
+			updateStatusUI("Standby")
+		end
+		Rayfield:Notify({
+			Title = "Auto Farm",
+			Content = AutoFarmPaused and "Semua Auto Farm di-pause." or "Auto Farm dilanjutkan.",
+			Duration = 2,
+		})
+	end,
+})
+
+SettingsTab:CreateSection("Debug Prompt Scanner")
+SettingsTab:CreateButton({
+	Name = "Scan Semua ProximityPrompt Aktif",
+	Callback = function()
+		runDebugPromptScan()
+	end,
+})
+
+DebugResultParagraph = SettingsTab:CreateParagraph({
+	Title = "Hasil Scan Terakhir",
+	Content = "Belum ada scan. Klik tombol di atas untuk memindai Workspace.",
+})
+
+SettingsTab:CreateSection("Kontrol GUI")
+SettingsTab:CreateButton({
+	Name = "Delete GUI (Full Cleanup)",
+	Callback = function()
+		fullCleanup()
+	end,
+})
+
+updateStatusUI("Standby")
+pcall(function()
+	Rayfield:LoadConfiguration()
+end)
