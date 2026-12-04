@@ -117,6 +117,7 @@ local CheckoutSessionId = nil
 local CheckoutActiveRegister = nil
 local CheckoutSessionBypass = false
 local CheckoutIsIdle = false
+local CheckoutVisualMode = nil
 local CheckoutIdleSince = nil
 local CheckoutStopRequestedAt = 0
 local CheckoutStartCooldown = 0
@@ -1486,12 +1487,21 @@ local function onCheckoutMinigameEvent(action, payload)
 			CheckoutActiveRegister = payload.Register
 			CheckoutSessionBypass = payload.Bypass == true
 			CheckoutIsIdle = false
+			CheckoutVisualMode = nil
 			CheckoutIdleSince = nil
 			CheckoutStopRequestedAt = 0
 			CheckoutCycle = nil
 			LastCheckoutAttemptSeq = 0
 			if AutoCashier then
 				CheckoutAutoManaged = true
+			end
+		end
+	elseif action == "CheckoutVisual" then
+		if payload.Id == CheckoutSessionId then
+			CheckoutVisualMode = payload.Mode
+			if payload.Mode == "Preparing" or payload.Mode == "Pickup" or payload.Mode == "Scan" then
+				CheckoutIsIdle = false
+				CheckoutIdleSince = nil
 			end
 		end
 	elseif action == "Cycle" then
@@ -1503,6 +1513,8 @@ local function onCheckoutMinigameEvent(action, payload)
 	elseif action == "Result" then
 		if payload.Id == CheckoutSessionId then
 			CheckoutCycle = nil
+			CheckoutIsIdle = false
+			CheckoutIdleSince = nil
 			if payload.Hit == true then
 				Stats.Checkout = Stats.Checkout + 1
 				updateStatusUI("Scanning Checkout")
@@ -1512,9 +1524,7 @@ local function onCheckoutMinigameEvent(action, payload)
 		if payload.Id == CheckoutSessionId then
 			CheckoutIsIdle = true
 			CheckoutCycle = nil
-			if CheckoutIdleSince == nil then
-				CheckoutIdleSince = os.clock()
-			end
+			CheckoutIdleSince = os.clock()
 		end
 	elseif action == "CancelCycle" then
 		if payload.Id == CheckoutSessionId then
@@ -1526,6 +1536,7 @@ local function onCheckoutMinigameEvent(action, payload)
 			CheckoutActiveRegister = nil
 			CheckoutSessionBypass = false
 			CheckoutIsIdle = false
+			CheckoutVisualMode = nil
 			CheckoutIdleSince = nil
 			CheckoutStopRequestedAt = 0
 			CheckoutAutoManaged = false
@@ -2120,40 +2131,6 @@ end
 ---------------------------------------
 -- UNIFIED PRIORITY SCHEDULER & ESP LOOPS
 ---------------------------------------
-local function hasPendingStationWork(character, rootPart)
-	if AutoCashier and findRealCheckoutTarget(character, rootPart, CheckoutActiveRegister) ~= nil then
-		return true
-	end
-	if AutoClean and isCarryingTrash(character) then
-		return true
-	end
-	if AutoStopThief and findStealingCustomer(rootPart) ~= nil then
-		return true
-	end
-	if AutoBuyBloxBull and needsBloxBull() and findBloxBullVendor(character, rootPart) ~= nil then
-		return true
-	end
-	if AutoPump and (findFinishFuelTarget(rootPart) ~= nil or findRefuelTarget(character, rootPart) ~= nil) then
-		return true
-	end
-	if AutoRepairPump and findRepairPumpTarget(character, rootPart) ~= nil then
-		return true
-	end
-	if AutoWashWindshield and findWindshieldTarget(character, rootPart) ~= nil then
-		return true
-	end
-	if AutoClean and (findCleanTarget(character, rootPart) ~= nil or findTrashBinTarget(character, rootPart) ~= nil) then
-		return true
-	end
-	if AutoRestock and findShelfSurfaceNeedingStock(nil, rootPart) ~= nil then
-		return true
-	end
-	if AutoStartCrank and needsElectricityCrank() and findCrankGeneratorTarget(character, rootPart) ~= nil then
-		return true
-	end
-	return false
-end
-
 task.spawn(function()
 	while Running do
 		if AutoFarmPaused then
@@ -2199,33 +2176,33 @@ task.spawn(function()
 							or CheckoutActiveRegister:GetAttribute("PowerEnabled") ~= true
 						)
 						local curItems = CheckoutActiveRegister and countPendingRegisterItems(CheckoutActiveRegister) or 0
-						local isWaitingEmpty = CheckoutIsIdle or (curItems == 0 and CheckoutCycle == nil)
+						local isVisualBusy = (
+							CheckoutVisualMode == "Preparing"
+							or CheckoutVisualMode == "Pickup"
+							or CheckoutVisualMode == "Scan"
+						)
 
 						if regBrokenOrDead then
 							stopCheckoutSession(false)
 							updateStatusUI("Kasir Tidak Aktif -> Keluar Mode Kasir")
 							checkoutExitStatusShown = true
-						elseif isWaitingEmpty then
+						elseif curItems > 0 or CheckoutCycle ~= nil or isVisualBusy then
+							CheckoutIsIdle = false
+							CheckoutIdleSince = nil
+						elseif CheckoutIsIdle then
 							if CheckoutIdleSince == nil then
 								CheckoutIdleSince = os.clock()
 							end
-							local otherWork = hasPendingStationWork(character, rootPart)
 							local elapsed = os.clock() - CheckoutIdleSince
-							if otherWork then
-								stopCheckoutSession(false)
-								updateStatusUI("Keluar Kasir -> Pindah Tugas Lain")
-								checkoutExitStatusShown = true
-							elseif elapsed >= CheckoutIdleExitDelay then
+							if elapsed >= CheckoutIdleExitDelay then
 								stopCheckoutSession(false)
 								updateStatusUI("Kasir Kosong -> Keluar Mode Kasir")
 								checkoutExitStatusShown = true
 							else
 								local remaining = math.max(0, CheckoutIdleExitDelay - elapsed)
-								updateStatusUI(string.format("Kasir Kosong (Keluar %.1fs)", remaining))
+								updateStatusUI(string.format("Menunggu Antrean Kasir (%.1fs)", remaining))
 								checkoutExitStatusShown = true
 							end
-						else
-							CheckoutIdleSince = nil
 						end
 					end
 				end
@@ -2463,6 +2440,7 @@ local function fullCleanup()
 	CheckoutActiveRegister = nil
 	CheckoutSessionBypass = false
 	CheckoutIsIdle = false
+	CheckoutVisualMode = nil
 	CheckoutIdleSince = nil
 	CheckoutStopRequestedAt = 0
 	CheckoutStartCooldown = 0
@@ -2559,7 +2537,7 @@ AutoCashierToggle = CheckoutTab:CreateToggle({
 
 CheckoutTab:CreateSlider({
 	Name = "Idle Exit Delay",
-	Range = { 0, 5 },
+	Range = { 0.5, 5 },
 	Increment = 0.25,
 	Suffix = "sec",
 	CurrentValue = 1.5,
