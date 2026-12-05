@@ -1,6 +1,6 @@
 # Zach's Service Station — Auto Farm, QoL & Utility
 
-Script Lua/Luau berbasis **Rayfield UI** untuk game Roblox *Zach's Service Station*. Seluruh logika otomatisasi terintegrasi langsung dengan 5 modul internal game asli (`ProductHandler`, `FuelHandler`, `JanitorHandler`, `DeliveryAndHandling`, dan `CrankController`), sehingga bekerja presisi sesuai state server, aman dari deteksi anti-cheat honeypot maupun `ExploitFlags`, serta mendukung pengecekan sintaks Lua 5.4 + suite unit test mock offline (`verify_zach.lua`).
+Script Lua/Luau berbasis **Rayfield UI** untuk game Roblox *Zach's Service Station*. Seluruh logika otomatisasi terintegrasi langsung dengan 6 modul internal game asli (`ProductHandler`, `FuelHandler`, `JanitorHandler`, `DeliveryAndHandling`, `CrankController`, dan `Paycheck` / `TimePayout`), sehingga bekerja presisi sesuai state server, aman dari deteksi anti-cheat honeypot maupun `ExploitFlags`, serta mendukung pengecekan sintaks Lua 5.4 + suite unit test mock offline (`verify_zach.lua`).
 
 ---
 
@@ -22,7 +22,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/RizxxDev/zach-service
 ### 1. Tab `Checkout`
 | Kontrol | Flag | Default | Fungsi |
 |---|---|---|---|
-| **Status & Statistik** | — | `Standby` | Menampilkan status live serta counter `Checkout`, `Pump`, `Clean`, `Restock`, `Crank`, `Thief`, dan `Total`. |
+| **Status & Statistik** | — | `Standby` | Menampilkan status live serta counter `Checkout`, `Pump`, `Clean`, `Restock`, `Crank`, `Thief`, `Paycheck`, dan `Total`. |
 | **Reset Counter** | — | — | Mereset semua angka statistik di UI ke `0`. |
 | **Auto Cashier (Teleport + Auto Scan + Auto Exit)** | `AutoCashierToggle` | `false` | Menunggu customer valid di kasir (`CollectionService` tag `"Checkout"`), teleport ke `Root.WorkPosition`, memicu `StartScanning`, auto-hit minigame tepat di hit window, dan otomatis `StopScanning` setelah kasir kosong. |
 | **Idle Exit Delay** | `CheckoutIdleExitSlider` | `1.5 sec` (`0.5–5`) | Lama jeda menunggu setelah server mengirim event resmi `"Idle"` sebelum memanggil `StopScanning` (mencegah keluar-masuk saat customer berikutnya menaruh barang). |
@@ -36,7 +36,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/RizxxDev/zach-service
 | **Auto Repair Pump** | `AutoRepairPumpToggle` | `false` | Memperbaiki pompa bensin yang `Broken == true` via `ProximityPoint.RepairPump`. |
 | **Auto Wash Windshield** | `AutoWindshieldToggle` | `false` | Mengambil `CleaningKit` otomatis jika belum membawa kit, lalu membersihkan kaca mobil (`CleanWindshield`). |
 | **Auto Clean, Trash & Dumpster** | `AutoCleanToggle` | `false` | Mengosongkan `TrashBin` (`State >= 0.2`), membuang sampah (`CarryingTrash`) ke `Dumpster`, dan membersihkan noda (`Mud Pile`, `Puddle`, `Dirt Stain`, `Dirty Window`, `Clean Solar Panel`, `Customer Toilet/Sink/Mirror`) sesuai ambang aman server. |
-| **Auto Restock Rak (2-Tahap)** | `AutoRestockToggle` | `false` | Mengambil `StorageBox`/`DeliveryBox` yang sesuai kebutuhan rak (`^Valid_` dengan `Amount < Max`), lalu memanggil `BoxFunc:InvokeServer("PlaceAtShelf", { shelf, validPart })`. |
+| **Auto Restock Rak (2-Tahap)** | `AutoRestockToggle` | `false` | Mengambil `StorageBox`/`DeliveryBox` sesuai kebutuhan rak (`^Valid_` `Amount < Max`), memanggil `PlaceAtShelf`, dan **otomatis memainkan minigame konveyor** bila player tidak punya gamepass *Avoid Minigames* (`Bypass == false`) — otomatis nonaktif jika `Bypass == true`. |
 | **Auto Stop Thief (Tangkap Pencuri)** | `AutoStopThiefToggle` | `false` | Mendeteksi customer dengan `Stealing == true` di `Workspace.Misc.Customers` dan memicu `StopThief`. |
 | **Auto Perfect Crank (Minigame)** | `AutoCrankMinigameToggle` | `false` | Auto-tap tepat di zona hijau Crank Generator (`CrankGenerator` `Protocol = 4`) menggunakan `RunService.Heartbeat`. |
 | **Auto Start Crank (Saat Listrik Rendah)** | `AutoStartCrankToggle` | `false` | Menuju generator (prioritas `FuelStorage_Cranker_Upgraded`) saat rasio listrik di bawah threshold dan `Stamina >= 25`. |
@@ -50,6 +50,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/RizxxDev/zach-service
 | **Anti-AFK** | `AntiAfkToggle` | `true` | Mencegah kick idle Roblox melalui `VirtualUser:ClickButton2`. |
 | **Auto Drink BloxBull (Stamina)** | `AutoBloxBullToggle` | `false` | **Prioritas Darurat (Priority 0)**: begitu `Stamina <= BloxBullMinStamina` dan stok vendor tersedia, langsung menghentikan Checkout/Crank aktif, membuang sampah yang sedang dipegang, lalu minum BloxBull sebelum kembali bekerja. |
 | **BloxBull Stamina Threshold** | `BloxBullStaminaSlider` | `25` (`10–80`) | Batas stamina pemicu **Auto Drink BloxBull**. |
+| **Auto Claim Paycheck** | `AutoClaimPaycheckToggle` | `false` | Otomatis mengklaim gaji playtime (`TimePayout` / `Paycheck`) di background tanpa mengganggu Checkout atau Crank (mengabaikan `Daily Wage`, menghormati `TimePayout_Eligible` dan backoff `5s`). |
 | **Aktifkan ESP Highlight** | `EspMasterToggle` | `false` | Master toggle untuk Visual ESP (dibatasi maksimal **25 Highlight** terdekat). |
 | **Filter ESP Kategori** | `EspCheckoutToggle`, `EspPumpToggle`, `EspCleanToggle`, `EspRestockToggle` | Semua `true` | Hijau (`Checkout`), Oranye (`Pump`), Merah (`Clean`/`TrashBin`/`Dumpster`/`Windshield`/`Thief`), Biru (`Restock` Rak & Box). |
 
@@ -84,7 +85,7 @@ Saat karakter tidak dalam kondisi pause, transisi stasiun (`StaticTransitioning`
 | `zach_service_station.lua` | Script utama (Rayfield UI + seluruh integrasi handler game). |
 | `README.md` | Panduan penggunaan, daftar kontrol UI, dan urutan prioritas scheduler. |
 | `TECHNICAL_HANDOFF.md` | Dokumen spesifikasi teknis lengkap untuk melanjutkan pengembangan di conversation atau AI lain. |
-| `verify_zach.lua` | Suite 14 unit test offline berbasis mock Roblox + audit statis simbol legacy. |
+| `verify_zach.lua` | Suite 16 unit test offline berbasis mock Roblox + audit statis simbol legacy. |
 
 Jalankan perintah berikut secara lokal (memerlukan Lua 5.4):
 

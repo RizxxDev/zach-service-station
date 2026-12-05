@@ -1,5 +1,5 @@
 -- Zach's Service Station | Auto Farm, QoL & Utility
--- Integrated with FuelHandler, JanitorHandler, DeliveryAndHandling, CrankController & ProductHandler internals
+-- Integrated with FuelHandler, JanitorHandler, DeliveryAndHandling, CrankController, ProductHandler & Paycheck internals
 -- Compatible with Roblox Luau & standard Lua 5.4 syntax checks
 
 ---------------------------------------
@@ -85,6 +85,7 @@ local CrankMinStamina = 25
 local AutoStopThief = false
 local AutoBuyBloxBull = false
 local BloxBullMinStamina = 25
+local AutoClaimPaycheck = false
 
 local AutoFarmPaused = false
 local PromptEnabled = false
@@ -113,6 +114,15 @@ local LastCrankTappedCycle = 0
 local CrankStartCooldown = 0
 local CrankStopRequestedAt = 0
 
+local RestockMinigameRemote = nil
+local RestockSessionId = nil
+local RestockSessionBypass = false
+local RestockAutoManaged = false
+local RestockCycles = {}
+local RestockCycleBySeq = {}
+local RestockRecoveryUntil = 0
+local RestockStopRequestedAt = 0
+
 local CheckoutMinigameRemote = nil
 local CheckoutSessionId = nil
 local CheckoutActiveRegister = nil
@@ -128,6 +138,16 @@ local LastCheckoutAttemptSeq = 0
 local ThiefCooldown = {}
 local BloxBullCooldown = 0
 
+local TimePayoutRemote = nil
+local PaycheckReceiptRemote = nil
+local PendingPaycheckTokens = {}
+local QueuedPaycheckSet = {}
+local ClaimedPaycheckTokens = {}
+local PaycheckClaimInFlight = nil
+local PaycheckClaimSentAt = 0
+local PaycheckNextAttemptAt = 0
+local PaycheckLastSyncAt = 0
+
 local Stats = {
 	Checkout = 0,
 	Pump = 0,
@@ -135,6 +155,7 @@ local Stats = {
 	Restock = 0,
 	Crank = 0,
 	Thief = 0,
+	Paycheck = 0,
 }
 
 local CurrentStatus = "Standby"
@@ -146,6 +167,7 @@ local Window
 local StatusParagraph
 local DebugResultParagraph
 local AutoCashierToggle
+local hasUrgentBloxBull
 
 local function trackConnection(conn)
 	if conn then
@@ -191,6 +213,9 @@ local function isPlayerBusy(rootPart)
 	end
 	if CheckoutSessionId ~= nil then
 		return true, "ScanningItems"
+	end
+	if RestockSessionId ~= nil then
+		return true, "Restocking"
 	end
 	if rootPart and rootPart.Anchored == true then
 		return true, "Anchored"
@@ -441,7 +466,7 @@ end))
 -- UI HELPERS
 ---------------------------------------
 local function getTotalActions()
-	return Stats.Checkout + Stats.Pump + Stats.Clean + Stats.Restock + Stats.Crank + Stats.Thief
+	return Stats.Checkout + Stats.Pump + Stats.Clean + Stats.Restock + Stats.Crank + Stats.Thief + Stats.Paycheck
 end
 
 local function updateStatusUI(statusText)
@@ -449,7 +474,7 @@ local function updateStatusUI(statusText)
 		CurrentStatus = statusText
 	end
 	local rendered = string.format(
-		"Status: %s\nCheckout: %d | Pump: %d | Clean: %d | Restock: %d | Crank: %d | Thief: %d (Total: %d)",
+		"Status: %s\nCheckout: %d | Pump: %d | Clean: %d | Restock: %d | Crank: %d | Thief: %d | Paycheck: %d (Total: %d)",
 		CurrentStatus,
 		Stats.Checkout,
 		Stats.Pump,
@@ -457,6 +482,7 @@ local function updateStatusUI(statusText)
 		Stats.Restock,
 		Stats.Crank,
 		Stats.Thief,
+		Stats.Paycheck,
 		getTotalActions()
 	)
 	if rendered ~= LastStatusRender then
@@ -1165,8 +1191,190 @@ local function findShelfSurfaceNeedingStock(preferredProduct, rootPart)
 	return bestShelf, bestPart, bestProd, bestDist
 end
 
+local function removeRestockCycle(seq)
+	RestockCycleBySeq[seq] = nil
+	for i = #RestockCycles, 1, -1 do
+		if RestockCycles[i].Sequence == seq then
+			table.remove(RestockCycles, i)
+		end
+	end
+end
+
+local function resetRestockSessionState()
+	RestockSessionId = nil
+	RestockSessionBypass = false
+	RestockAutoManaged = false
+	RestockCycles = {}
+	RestockCycleBySeq = {}
+	RestockRecoveryUntil = 0
+	RestockStopRequestedAt = 0
+end
+
+local function onRestockMinigameEvent(action, payload)
+	if not Running then
+		return
+	end
+
+	if action == "Session" then
+		if type(payload) == "table" and type(payload.Id) == "string" and payload.Id ~= "" then
+			RestockSessionId = payload.Id
+			RestockSessionBypass = (payload.Bypass == true)
+			RestockCycles = {}
+			RestockCycleBySeq = {}
+			RestockRecoveryUntil = 0
+			RestockStopRequestedAt = 0
+			if AutoRestock then
+				RestockAutoManaged = true
+			else
+				RestockAutoManaged = false
+			end
+		end
+		return
+	end
+
+	if type(payload) ~= "table" or not RestockSessionId or payload.Id ~= RestockSessionId then
+		return
+	end
+
+	if action == "Cycle" then
+		if not RestockSessionBypass and type(payload.Sequence) == "number" and not RestockCycleBySeq[payload.Sequence] then
+			local entry = {
+				Sequence = payload.Sequence,
+				StartTime = tonumber(payload.StartTime) or 0,
+				HitStart = tonumber(payload.HitStart),
+				HitEnd = tonumber(payload.HitEnd),
+				TargetTime = tonumber(payload.TargetTime),
+				EndTime = tonumber(payload.EndTime),
+				Deadline = tonumber(payload.Deadline),
+				Attempted = false,
+				Closed = false,
+			}
+			RestockCycleBySeq[payload.Sequence] = entry
+			table.insert(RestockCycles, entry)
+		end
+	elseif action == "Result" then
+		local entry = RestockCycleBySeq[payload.Sequence]
+		if entry then
+			entry.Closed = true
+			entry.Attempted = true
+			removeRestockCycle(payload.Sequence)
+		end
+		if payload.Hit == true then
+			updateStatusUI(string.format("Restock Minigame (%s/%s)", tostring(payload.Placed or "?"), tostring(payload.Total or "?")))
+		end
+	elseif action == "Recovery" then
+		local entry = RestockCycleBySeq[payload.Sequence]
+		if entry then
+			entry.Closed = true
+			removeRestockCycle(payload.Sequence)
+		end
+	elseif action == "InputRecovery" then
+		local endTime = tonumber(payload.EndTime)
+		if endTime and endTime == endTime and math.abs(endTime) < math.huge then
+			RestockRecoveryUntil = math.max(RestockRecoveryUntil, endTime)
+		end
+	elseif action == "End" then
+		resetRestockSessionState()
+	end
+end
+
+local function ensureRestockMinigameRemoteBound()
+	if RestockMinigameRemote and RestockMinigameRemote.Parent then
+		return RestockMinigameRemote
+	end
+	if not ReplicatedStorage then
+		return nil
+	end
+	local dh = ReplicatedStorage:FindFirstChild("DeliveryAndHandling", true)
+	local mg = dh and dh:FindFirstChild("Minigame")
+	local remote = mg and mg:FindFirstChild("MinigameRemote")
+	if remote and remote:IsA("RemoteEvent") then
+		RestockMinigameRemote = remote
+		trackConnection(remote.OnClientEvent:Connect(onRestockMinigameEvent))
+		return remote
+	end
+	return nil
+end
+
+local function stopRestockSession(force)
+	if not RestockSessionId or not RestockMinigameRemote or not RestockMinigameRemote.FireServer then
+		return false
+	end
+	local now = os.clock()
+	if not force and (now - RestockStopRequestedAt) < 0.6 then
+		return false
+	end
+	RestockStopRequestedAt = now
+	pcall(function()
+		RestockMinigameRemote:FireServer("Stop", RestockSessionId)
+	end)
+	return true
+end
+
+local function stepAutoRestockMinigame()
+	if not Running or not RestockSessionId or not RestockMinigameRemote then
+		return
+	end
+
+	-- Preempt immediately if Urgent BloxBull is needed while PlaceAtShelf yields scheduler
+	if hasUrgentBloxBull then
+		local character, _, rootPart = getCharacterParts()
+		if character and rootPart and hasUrgentBloxBull(character, rootPart) then
+			stopRestockSession(false)
+			updateStatusUI("Stamina Rendah -> Stop Restock untuk BloxBull")
+			return
+		end
+	end
+
+	-- Single-toggle + automatic Gamepass (Bypass) detection
+	if not AutoRestock or AutoFarmPaused or RestockSessionBypass then
+		return
+	end
+
+	local now = Workspace:GetServerTimeNow()
+	if now + 1e-6 < RestockRecoveryUntil then
+		return
+	end
+
+	local bestEntry = nil
+	local bestHitCenter = math.huge
+	for i = #RestockCycles, 1, -1 do
+		local entry = RestockCycles[i]
+		local expired = entry.Closed
+			or (entry.Deadline and now > entry.Deadline)
+			or (entry.HitEnd and now > entry.HitEnd)
+		if expired then
+			RestockCycleBySeq[entry.Sequence] = nil
+			table.remove(RestockCycles, i)
+		elseif not entry.Attempted and entry.HitStart and entry.HitEnd and entry.HitEnd > entry.HitStart then
+			local hitCenter = (entry.HitStart + entry.HitEnd) * 0.5
+			if entry.TargetTime and entry.TargetTime >= entry.HitStart and entry.TargetTime <= entry.HitEnd then
+				hitCenter = entry.TargetTime
+			end
+			if now >= hitCenter and now <= entry.HitEnd then
+				if (hitCenter < bestHitCenter) or (hitCenter == bestHitCenter and bestEntry and entry.Sequence < bestEntry.Sequence) then
+					bestHitCenter = hitCenter
+					bestEntry = entry
+				end
+			end
+		end
+	end
+
+	if bestEntry then
+		bestEntry.Attempted = true
+		pcall(function()
+			RestockMinigameRemote:FireServer("Attempt", RestockSessionId, bestEntry.Sequence, now)
+		end)
+	end
+end
+
+ensureRestockMinigameRemoteBound()
+if RunService and RunService.Heartbeat then
+	trackConnection(RunService.Heartbeat:Connect(stepAutoRestockMinigame))
+end
+
 local function runRestockStep(character, rootPart)
-	if isCarryingTrash(character) then
+	if isCarryingTrash(character) or RestockSessionId ~= nil then
 		return false
 	end
 
@@ -1188,6 +1396,7 @@ local function runRestockStep(character, rootPart)
 
 			local boxFunc = getBoxFunc()
 			if boxFunc and boxFunc.InvokeServer then
+				RestockAutoManaged = true
 				local ok, res = pcall(function()
 					return boxFunc:InvokeServer("PlaceAtShelf", { shelf, validPart })
 				end)
@@ -1870,7 +2079,7 @@ local function findBloxBullVendor(character, rootPart, ignoreTrash)
 	return bestPrompt, bestCF, bestDist
 end
 
-local function hasUrgentBloxBull(character, rootPart)
+hasUrgentBloxBull = function(character, rootPart)
 	if not AutoBuyBloxBull or not needsBloxBull() then
 		return false
 	end
@@ -1893,6 +2102,145 @@ local function runBloxBullStep(character, rootPart)
 		BloxBullCooldown = os.clock() + 8
 		task.wait(0.25)
 		return true
+	end
+
+	return false
+end
+
+---------------------------------------
+-- PAYCHECK / TIMEPAYOUT INTEGRATION
+---------------------------------------
+local function enqueuePaycheckToken(token)
+	if type(token) ~= "string" or token == "" then
+		return
+	end
+	if ClaimedPaycheckTokens[token] or QueuedPaycheckSet[token] then
+		return
+	end
+	QueuedPaycheckSet[token] = true
+	table.insert(PendingPaycheckTokens, token)
+end
+
+local function removePendingPaycheckToken(token)
+	QueuedPaycheckSet[token] = nil
+	for i = #PendingPaycheckTokens, 1, -1 do
+		if PendingPaycheckTokens[i] == token then
+			table.remove(PendingPaycheckTokens, i)
+		end
+	end
+end
+
+local function onPaycheckReceiptEvent(payload)
+	if not Running or type(payload) ~= "table" then
+		return
+	end
+	if payload.Reason == "Daily Wage" or payload.ClaimType ~= "Playtime" then
+		return
+	end
+	if type(payload.Id) == "string" and payload.Id ~= "" then
+		enqueuePaycheckToken(payload.Id)
+	end
+end
+
+local function onTimePayoutEvent(action, payload)
+	if not Running or action ~= "ClaimResult" or type(payload) ~= "table" then
+		return
+	end
+	local token = payload.Token
+	if type(token) ~= "string" or token == "" then
+		return
+	end
+
+	if PaycheckClaimInFlight == token then
+		PaycheckClaimInFlight = nil
+		PaycheckClaimSentAt = 0
+	end
+
+	if payload.Ok == true then
+		if not ClaimedPaycheckTokens[token] then
+			ClaimedPaycheckTokens[token] = true
+			removePendingPaycheckToken(token)
+			Stats.Paycheck = Stats.Paycheck + 1
+			PaycheckNextAttemptAt = os.clock() + 0.35
+			updateStatusUI()
+		end
+	else
+		PaycheckNextAttemptAt = os.clock() + 5
+	end
+end
+
+local function ensurePaycheckRemotesBound()
+	if ReplicatedStorage then
+		if not TimePayoutRemote or not TimePayoutRemote.Parent then
+			local tpMod = ReplicatedStorage:FindFirstChild("TimePayout")
+			local tpEvent = tpMod and tpMod:FindFirstChild("Event")
+			if tpEvent and tpEvent:IsA("RemoteEvent") then
+				TimePayoutRemote = tpEvent
+				trackConnection(tpEvent.OnClientEvent:Connect(onTimePayoutEvent))
+			end
+		end
+		if not PaycheckReceiptRemote or not PaycheckReceiptRemote.Parent then
+			local pcMod = ReplicatedStorage:FindFirstChild("Paycheck", true)
+			local pcEvent = pcMod and pcMod:FindFirstChild("Event")
+			if pcEvent and pcEvent:IsA("RemoteEvent") then
+				PaycheckReceiptRemote = pcEvent
+				trackConnection(pcEvent.OnClientEvent:Connect(onPaycheckReceiptEvent))
+			end
+		end
+	end
+	return TimePayoutRemote
+end
+
+ensurePaycheckRemotesBound()
+
+local function stepAutoClaimPaycheck()
+	if not Running or not AutoClaimPaycheck or AutoFarmPaused or isStationTransitioning() then
+		return false
+	end
+	if LocalPlayer and LocalPlayer:GetAttribute("TimePayout_Eligible") == false then
+		return false
+	end
+
+	ensurePaycheckRemotesBound()
+	if not TimePayoutRemote or not TimePayoutRemote.FireServer then
+		return false
+	end
+
+	local now = os.clock()
+	if PaycheckClaimInFlight ~= nil and (now - PaycheckClaimSentAt) >= 10 then
+		PaycheckClaimInFlight = nil
+		PaycheckClaimSentAt = 0
+	end
+	if PaycheckClaimInFlight ~= nil or now < PaycheckNextAttemptAt then
+		return false
+	end
+
+	if LocalPlayer and LocalPlayer:GetAttribute("TimePayout_Ready") == true then
+		local attrToken = LocalPlayer:GetAttribute("TimePayout_Token")
+		if type(attrToken) == "string" and attrToken ~= "" then
+			enqueuePaycheckToken(attrToken)
+		elseif (now - PaycheckLastSyncAt) >= 2.5 then
+			PaycheckLastSyncAt = now
+			pcall(function()
+				TimePayoutRemote:FireServer("Sync")
+			end)
+			return false
+		end
+	end
+
+	while #PendingPaycheckTokens > 0 do
+		local token = PendingPaycheckTokens[1]
+		if ClaimedPaycheckTokens[token] then
+			removePendingPaycheckToken(token)
+		else
+			PaycheckClaimInFlight = token
+			PaycheckClaimSentAt = now
+			PaycheckNextAttemptAt = now + 0.35
+			pcall(function()
+				TimePayoutRemote:FireServer("Claim", token)
+			end)
+			return true
+		end
 	end
 
 	return false
@@ -2165,6 +2513,9 @@ task.spawn(function()
 			if CheckoutSessionId ~= nil and CheckoutAutoManaged then
 				stopCheckoutSession(false)
 			end
+			if RestockSessionId ~= nil and RestockAutoManaged then
+				stopRestockSession(false)
+			end
 			updateStatusUI("PAUSED (Tekan G untuk lanjut)")
 			task.wait(0.2)
 		elseif isStationTransitioning() then
@@ -2185,6 +2536,15 @@ task.spawn(function()
 				if not CheckoutMinigameRemote then
 					ensureCheckoutMinigameRemoteBound()
 				end
+				if not RestockMinigameRemote then
+					ensureRestockMinigameRemoteBound()
+				end
+				if not TimePayoutRemote or not PaycheckReceiptRemote then
+					ensurePaycheckRemotesBound()
+				end
+				if AutoClaimPaycheck then
+					stepAutoClaimPaycheck()
+				end
 
 				local urgentBloxBull = hasUrgentBloxBull(character, rootPart)
 
@@ -2199,6 +2559,11 @@ task.spawn(function()
 					if CrankSessionId ~= nil then
 						stopCrankSession(false)
 						updateStatusUI("Stamina Rendah -> Stop Crank untuk BloxBull")
+						checkoutExitStatusShown = true
+					end
+					if RestockSessionId ~= nil then
+						stopRestockSession(false)
+						updateStatusUI("Stamina Rendah -> Stop Restock untuk BloxBull")
 						checkoutExitStatusShown = true
 					end
 				elseif CheckoutSessionId ~= nil then
@@ -2475,6 +2840,9 @@ local function fullCleanup()
 	if CheckoutSessionId ~= nil and CheckoutAutoManaged then
 		stopCheckoutSession(true)
 	end
+	if RestockSessionId ~= nil and RestockAutoManaged then
+		stopRestockSession(true)
+	end
 	Running = false
 	AutoCashier = false
 	AutoPump = false
@@ -2486,6 +2854,7 @@ local function fullCleanup()
 	AutoStartCrank = false
 	AutoStopThief = false
 	AutoBuyBloxBull = false
+	AutoClaimPaycheck = false
 	CrankSessionId = nil
 	CrankCyclePacket = nil
 	LastCrankTappedCycle = 0
@@ -2503,6 +2872,17 @@ local function fullCleanup()
 	CheckoutCycle = nil
 	LastCheckoutAttemptSeq = 0
 	CheckoutMinigameRemote = nil
+	resetRestockSessionState()
+	RestockMinigameRemote = nil
+	TimePayoutRemote = nil
+	PaycheckReceiptRemote = nil
+	PendingPaycheckTokens = {}
+	QueuedPaycheckSet = {}
+	ClaimedPaycheckTokens = {}
+	PaycheckClaimInFlight = nil
+	PaycheckClaimSentAt = 0
+	PaycheckNextAttemptAt = 0
+	PaycheckLastSyncAt = 0
 	ThiefCooldown = {}
 	EspEnabled = false
 	AutoFarmPaused = false
@@ -2559,7 +2939,7 @@ local CheckoutTab = Window:CreateTab("Checkout", 4483362458)
 CheckoutTab:CreateSection("Status & Statistik")
 StatusParagraph = CheckoutTab:CreateParagraph({
 	Title = "Status & Statistik",
-	Content = "Status: Standby\nCheckout: 0 | Pump: 0 | Clean: 0 | Restock: 0 | Crank: 0 | Thief: 0 (Total: 0)",
+	Content = "Status: Standby\nCheckout: 0 | Pump: 0 | Clean: 0 | Restock: 0 | Crank: 0 | Thief: 0 | Paycheck: 0 (Total: 0)",
 })
 
 CheckoutTab:CreateButton({
@@ -2571,6 +2951,7 @@ CheckoutTab:CreateButton({
 		Stats.Restock = 0
 		Stats.Crank = 0
 		Stats.Thief = 0
+		Stats.Paycheck = 0
 		LastStatusRender = ""
 		updateStatusUI()
 	end,
@@ -2670,6 +3051,10 @@ StationTab:CreateToggle({
 	Flag = "AutoRestockToggle",
 	Callback = function(Value)
 		AutoRestock = Value
+		if not AutoRestock and RestockSessionId ~= nil and RestockAutoManaged then
+			stopRestockSession(true)
+			updateStatusUI("Auto Restock Dimatikan -> Stop Minigame")
+		end
 	end,
 })
 
@@ -2776,6 +3161,15 @@ PlayerTab:CreateSlider({
 	end,
 })
 
+PlayerTab:CreateToggle({
+	Name = "Auto Claim Paycheck",
+	CurrentValue = false,
+	Flag = "AutoClaimPaycheckToggle",
+	Callback = function(Value)
+		AutoClaimPaycheck = Value
+	end,
+})
+
 PlayerTab:CreateSection("Visuals / ESP (Maks. 25 Highlight)")
 PlayerTab:CreateToggle({
 	Name = "Aktifkan ESP Highlight",
@@ -2867,6 +3261,9 @@ SettingsTab:CreateKeybind({
 		if AutoFarmPaused then
 			if CheckoutSessionId ~= nil and CheckoutAutoManaged then
 				stopCheckoutSession(true)
+			end
+			if RestockSessionId ~= nil and RestockAutoManaged then
+				stopRestockSession(true)
 			end
 			updateStatusUI("PAUSED (Tekan G untuk lanjut)")
 		else

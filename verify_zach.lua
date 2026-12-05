@@ -400,6 +400,27 @@ local function resetWorldAndRun()
 		table.insert(checkoutMinigameFires, { action = action, id = id, seq = seq, ts = ts })
 	end
 
+	local timePayoutMod = makeInstance("ModuleScript", "TimePayout", replicatedStorage)
+	local timePayoutFires = {}
+	local timePayoutRemote = makeInstance("RemoteEvent", "Event", timePayoutMod)
+	timePayoutRemote.OnClientEvent = newSignal()
+	timePayoutRemote.FireServer = function(_, action, token)
+		table.insert(timePayoutFires, { action = action, token = token })
+	end
+
+	local paycheckMod = makeInstance("ModuleScript", "Paycheck", replicatedStorage)
+	local paycheckReceiptRemote = makeInstance("RemoteEvent", "Event", paycheckMod)
+	paycheckReceiptRemote.OnClientEvent = newSignal()
+
+	local dhMod = makeInstance("ModuleScript", "DeliveryAndHandling", replicatedStorage)
+	local dhMinigame = makeInstance("ModuleScript", "Minigame", dhMod)
+	local restockMinigameFires = {}
+	local restockMinigameRemote = makeInstance("RemoteEvent", "MinigameRemote", dhMinigame)
+	restockMinigameRemote.OnClientEvent = newSignal()
+	restockMinigameRemote.FireServer = function(_, action, id, seq, ts)
+		table.insert(restockMinigameFires, { action = action, id = id, seq = seq, ts = ts })
+	end
+
 	local boxFuncInvokes = {}
 	local boxFunc = makeInstance("RemoteFunction", "BoxFunc", remotesFolder)
 	boxFunc.InvokeServer = function(_, action, args)
@@ -743,6 +764,11 @@ local function resetWorldAndRun()
 		mainRemoteFires = mainRemoteFires,
 		checkoutMinigameFires = checkoutMinigameFires,
 		checkoutMinigameRemote = checkoutMinigameRemote,
+		timePayoutFires = timePayoutFires,
+		timePayoutRemote = timePayoutRemote,
+		paycheckReceiptRemote = paycheckReceiptRemote,
+		restockMinigameFires = restockMinigameFires,
+		restockMinigameRemote = restockMinigameRemote,
 		runSvc = runSvc,
 		setServerTime = function(t) serverTime = t end,
 		advanceClock = function(dt) fakeClock = fakeClock + dt end,
@@ -1211,6 +1237,9 @@ assertEq(Workspace.DescendantRemoving.CountConnected(), 0, "DescendantRemoving d
 assertEq(env.runSvc.Heartbeat.CountConnected(), 0, "RunService.Heartbeat disconnected")
 assertEq(env.crankRemote.OnClientEvent.CountConnected(), 0, "CrankGenerator.OnClientEvent disconnected")
 assertEq(env.checkoutMinigameRemote.OnClientEvent.CountConnected(), 0, "CheckoutMinigameRemote.OnClientEvent disconnected")
+assertEq(env.timePayoutRemote.OnClientEvent.CountConnected(), 0, "TimePayout.Event.OnClientEvent disconnected")
+assertEq(env.paycheckReceiptRemote.OnClientEvent.CountConnected(), 0, "Paycheck.Event.OnClientEvent disconnected")
+assertEq(env.restockMinigameRemote.OnClientEvent.CountConnected(), 0, "DeliveryAndHandling.MinigameRemote disconnected")
 assertEq(env.localPlayer.Idled.CountConnected(), 0, "Idled disconnected")
 assertEq(env.localPlayer.CharacterAdded.CountConnected(), 0, "CharacterAdded disconnected")
 env.stepTasks(1)
@@ -1289,6 +1318,186 @@ bbItem1:Destroy()
 envBB.uiState.controls["Delete GUI (Full Cleanup)"].Callback()
 envBB.stepTasks(3)
 assertEq(#envBB.spawned, 0, "envBB background loops exited cleanly")
+
+-- TEST 15: Auto Claim Paycheck (TimePayout + Paycheck Receipt Integration)
+local envPC = resetWorldAndRun()
+assertTrue(envPC.uiState.controls.AutoClaimPaycheckToggle ~= nil, "AutoClaimPaycheckToggle present")
+envPC.uiState.controls.AutoClaimPaycheckToggle:Set(true)
+
+-- 15a: Ineligible player must NOT Sync or Claim
+envPC.localPlayer:SetAttribute("TimePayout_Eligible", false)
+envPC.localPlayer:SetAttribute("TimePayout_Ready", true)
+envPC.localPlayer:SetAttribute("TimePayout_Token", "pay-inelig")
+envPC.stepTasks(2)
+assertEq(#envPC.timePayoutFires, 0, "Ineligible player does not Sync or Claim")
+
+-- 15b: Eligible & Ready without Token triggers Sync
+envPC.localPlayer:SetAttribute("TimePayout_Eligible", true)
+envPC.localPlayer:SetAttribute("TimePayout_Token", "")
+envPC.stepTasks(1)
+assertEq(#envPC.timePayoutFires, 1, "Ready without token triggers Sync")
+assertEq(envPC.timePayoutFires[1].action, "Sync", "Action is Sync")
+
+-- 15c: Passive Claim works smoothly even while Checkout session is active (without cancelling Checkout)
+envPC.checkoutMinigameRemote.OnClientEvent:Fire("Session", { Id = "sess-pc", Register = envPC.realCheckout1, Bypass = false })
+envPC.localPlayer:SetAttribute("TimePayout_Token", "pay-1")
+local stopsBeforePC = #envPC.mainRemoteFires
+envPC.stepTasks(1)
+assertEq(#envPC.timePayoutFires, 2, "Claim fires even while busy in Checkout session")
+assertEq(envPC.timePayoutFires[2].action, "Claim", "Action is Claim")
+assertEq(envPC.timePayoutFires[2].token, "pay-1", "Claim token is pay-1")
+assertEq(#envPC.mainRemoteFires, stopsBeforePC, "Passive Paycheck claim does NOT cancel Checkout")
+
+envPC.timePayoutRemote.OnClientEvent:Fire("ClaimResult", { Token = "pay-1", Ok = true })
+assertTrue(string.find(envPC.uiState.controls["Status & Statistik"].Content, "Paycheck: 1", 1, true) ~= nil, "Paycheck counter incremented to 1")
+envPC.advanceClock(1.0)
+envPC.stepTasks(1)
+assertEq(#envPC.timePayoutFires, 2, "Already claimed pay-1 is NOT re-claimed")
+envPC.checkoutMinigameRemote.OnClientEvent:Fire("End", { Id = "sess-pc" })
+envPC.localPlayer:SetAttribute("TimePayout_Ready", false)
+envPC.localPlayer:SetAttribute("TimePayout_Token", nil)
+
+-- 15d: Stacked Playtime receipts from Paycheck.Event; ignore Daily Wage & non-Playtime receipts
+envPC.paycheckReceiptRemote.OnClientEvent:Fire({ Id = "dw-1", ClaimType = "Playtime", Reason = "Daily Wage", Amount = 50 })
+envPC.paycheckReceiptRemote.OnClientEvent:Fire({ Id = "bonus-1", ClaimType = "Bonus", Reason = "Tip", Amount = 25 })
+envPC.paycheckReceiptRemote.OnClientEvent:Fire({ Id = "pay-2", ClaimType = "Playtime", Reason = "Paycheck", Amount = 100 })
+envPC.paycheckReceiptRemote.OnClientEvent:Fire({ Id = "pay-3", ClaimType = "Playtime", Reason = "Paycheck", Amount = 100 })
+
+envPC.advanceClock(0.5)
+envPC.stepTasks(1)
+assertEq(#envPC.timePayoutFires, 3, "First stacked Playtime receipt claimed")
+assertEq(envPC.timePayoutFires[3].token, "pay-2", "Claims pay-2 (ignoring Daily Wage and Bonus)")
+envPC.timePayoutRemote.OnClientEvent:Fire("ClaimResult", { Token = "pay-2", Ok = true })
+
+envPC.advanceClock(0.5)
+envPC.stepTasks(1)
+assertEq(#envPC.timePayoutFires, 4, "Second stacked Playtime receipt claimed")
+assertEq(envPC.timePayoutFires[4].token, "pay-3", "Claims pay-3")
+envPC.timePayoutRemote.OnClientEvent:Fire("ClaimResult", { Token = "pay-3", Ok = true })
+assertTrue(string.find(envPC.uiState.controls["Status & Statistik"].Content, "Paycheck: 3", 1, true) ~= nil, "Paycheck counter incremented to 3")
+
+-- 15e: Failure backoff (5s) + Full Cleanup disconnects Paycheck remotes
+envPC.paycheckReceiptRemote.OnClientEvent:Fire({ Id = "pay-fail", ClaimType = "Playtime", Reason = "Paycheck", Amount = 100 })
+envPC.advanceClock(0.5)
+envPC.stepTasks(1)
+assertEq(#envPC.timePayoutFires, 5, "Attempts pay-fail")
+envPC.timePayoutRemote.OnClientEvent:Fire("ClaimResult", { Token = "pay-fail", Ok = false, Error = "Not ready" })
+
+envPC.advanceClock(1.0) -- < 5s backoff
+envPC.stepTasks(1)
+assertEq(#envPC.timePayoutFires, 5, "Respects 5s failure backoff before retrying")
+
+envPC.advanceClock(4.5) -- total 5.5s >= 5s
+envPC.stepTasks(1)
+assertEq(#envPC.timePayoutFires, 6, "Retries pay-fail after backoff expires")
+assertEq(envPC.timePayoutFires[6].token, "pay-fail", "Retries token pay-fail")
+
+envPC.uiState.controls["Delete GUI (Full Cleanup)"].Callback()
+assertEq(envPC.timePayoutRemote.OnClientEvent.CountConnected(), 0, "envPC TimePayout disconnected")
+assertEq(envPC.paycheckReceiptRemote.OnClientEvent.CountConnected(), 0, "envPC Paycheck disconnected")
+envPC.stepTasks(1)
+assertEq(#envPC.spawned, 0, "envPC background loops exited cleanly")
+
+-- TEST 16: Auto Restock Minigame (1 Toggle + Auto Gamepass Bypass Detection)
+local envRM = resetWorldAndRun()
+assertEq(envRM.uiState.controls.AutoRestockMinigameToggle, nil, "No separate Restock Minigame toggle (uses 1 AutoRestockToggle)")
+
+-- 16a: Player WITH Gamepass (Bypass = true) -> auto-QTE stays OFF (0 Attempts fired)
+envRM.uiState.controls.AutoRestockToggle:Set(true)
+envRM.restockMinigameRemote.OnClientEvent:Fire("Session", { Id = "rs-gp", Bypass = true })
+envRM.restockMinigameRemote.OnClientEvent:Fire("Cycle", {
+	Id = "rs-gp", Sequence = 1, StartTime = 1000.0, HitStart = 1001.0, HitEnd = 1001.4, TargetTime = 1001.2, Deadline = 1001.8,
+})
+envRM.setServerTime(1001.2)
+envRM.runSvc.Heartbeat:Fire(0.016)
+assertEq(#envRM.restockMinigameFires, 0, "Bypass=true (has gamepass) disables auto-QTE Attempt")
+envRM.restockMinigameRemote.OnClientEvent:Fire("End", { Id = "rs-gp" })
+
+-- 16b: Player WITHOUT Gamepass (Bypass = false) + Multi-Item Conveyor + InputRecovery
+envRM.restockMinigameRemote.OnClientEvent:Fire("Session", { Id = "rs-nogp", Bypass = false })
+envRM.restockMinigameRemote.OnClientEvent:Fire("Cycle", {
+	Id = "rs-nogp", Sequence = 1, StartTime = 1000.0, HitStart = 1001.0, HitEnd = 1001.4, TargetTime = 1001.2, Deadline = 1001.8,
+})
+envRM.restockMinigameRemote.OnClientEvent:Fire("Cycle", {
+	Id = "rs-nogp", Sequence = 2, StartTime = 1000.6, HitStart = 1001.6, HitEnd = 1002.0, TargetTime = 1001.8, Deadline = 1002.4,
+})
+
+envRM.setServerTime(1000.5)
+envRM.runSvc.Heartbeat:Fire(0.016)
+assertEq(#envRM.restockMinigameFires, 0, "No Attempt before HitStart/TargetTime")
+
+-- InputRecovery blocks Attempt until EndTime = 1001.3
+envRM.restockMinigameRemote.OnClientEvent:Fire("InputRecovery", { Id = "rs-nogp", Stamp = 1001.0, EndTime = 1001.3 })
+envRM.setServerTime(1001.2)
+envRM.runSvc.Heartbeat:Fire(0.016)
+assertEq(#envRM.restockMinigameFires, 0, "InputRecovery blocks Attempt before EndTime")
+
+envRM.setServerTime(1001.35)
+envRM.runSvc.Heartbeat:Fire(0.016)
+assertEq(#envRM.restockMinigameFires, 1, "Attempt fires for Sequence 1 once recovery ends")
+assertEq(envRM.restockMinigameFires[1].action, "Attempt", "Action is Attempt")
+assertEq(envRM.restockMinigameFires[1].id, "rs-nogp", "Session id matches")
+assertEq(envRM.restockMinigameFires[1].seq, 1, "Sequence 1 matches")
+
+-- No duplicate Attempt for Sequence 1
+envRM.setServerTime(1001.38)
+envRM.runSvc.Heartbeat:Fire(0.016)
+assertEq(#envRM.restockMinigameFires, 1, "No duplicate Attempt for Sequence 1")
+
+envRM.restockMinigameRemote.OnClientEvent:Fire("Result", { Id = "rs-nogp", Sequence = 1, Hit = true, Placed = 2, Total = 6 })
+
+-- Sequence 2 hits on TargetTime = 1001.8
+envRM.setServerTime(1001.8)
+envRM.runSvc.Heartbeat:Fire(0.016)
+assertEq(#envRM.restockMinigameFires, 2, "Attempt fires for Sequence 2 on conveyor")
+assertEq(envRM.restockMinigameFires[2].seq, 2, "Sequence 2 matches")
+envRM.restockMinigameRemote.OnClientEvent:Fire("Recovery", { Id = "rs-nogp", Sequence = 2, NextMultiplier = 1 })
+
+-- 16c: Urgent BloxBull Preemption interrupts Restock Minigame via Heartbeat
+envRM.uiState.controls.AutoBloxBullToggle:Set(true)
+envRM.uiState.controls.BloxBullStaminaSlider:Set(30)
+envRM.vendorsFolder:SetAttribute("Available", 3)
+envRM.localPlayer:SetAttribute("Stamina", 15)
+envRM.runSvc.Heartbeat:Fire(0.016)
+assertEq(#envRM.restockMinigameFires, 3, "Urgent BloxBull stops active Restock Minigame via Heartbeat")
+assertEq(envRM.restockMinigameFires[3].action, "Stop", "Restock action is Stop")
+assertEq(envRM.restockMinigameFires[3].id, "rs-nogp", "Stops rs-nogp")
+envRM.restockMinigameRemote.OnClientEvent:Fire("End", { Id = "rs-nogp" })
+envRM.localPlayer:SetAttribute("Stamina", 80)
+envRM.uiState.controls.AutoBloxBullToggle:Set(false)
+
+-- 16d: Toggle OFF stops session, Manual restock session protected when OFF, Full Cleanup stops & disconnects
+envRM.advanceClock(2.0)
+envRM.restockMinigameRemote.OnClientEvent:Fire("Session", { Id = "rs-off", Bypass = false })
+local firesBeforeOff = #envRM.restockMinigameFires
+envRM.uiState.controls.AutoRestockToggle:Set(false)
+assertEq(#envRM.restockMinigameFires, firesBeforeOff + 1, "Turning AutoRestock OFF stops active Restock Minigame")
+assertEq(envRM.restockMinigameFires[#envRM.restockMinigameFires].action, "Stop", "Action is Stop")
+assertEq(envRM.restockMinigameFires[#envRM.restockMinigameFires].id, "rs-off", "Stops rs-off")
+envRM.restockMinigameRemote.OnClientEvent:Fire("End", { Id = "rs-off" })
+
+-- Manual restock session while AutoRestock == false must NOT be auto-hit or stopped
+envRM.restockMinigameRemote.OnClientEvent:Fire("Session", { Id = "rs-manual", Bypass = false })
+envRM.restockMinigameRemote.OnClientEvent:Fire("Cycle", {
+	Id = "rs-manual", Sequence = 1, StartTime = 1004.0, HitStart = 1005.0, HitEnd = 1005.4, TargetTime = 1005.2, Deadline = 1005.8,
+})
+local firesBeforeManual = #envRM.restockMinigameFires
+envRM.setServerTime(1005.2)
+envRM.runSvc.Heartbeat:Fire(0.016)
+assertEq(#envRM.restockMinigameFires, firesBeforeManual, "Manual restock session NOT auto-hit when AutoRestock OFF")
+envRM.restockMinigameRemote.OnClientEvent:Fire("End", { Id = "rs-manual" })
+
+-- Full Cleanup stops auto restock session and disconnects remote
+envRM.advanceClock(2.0)
+envRM.uiState.controls.AutoRestockToggle:Set(true)
+envRM.restockMinigameRemote.OnClientEvent:Fire("Session", { Id = "rs-clean", Bypass = false })
+local firesBeforeClean = #envRM.restockMinigameFires
+envRM.uiState.controls["Delete GUI (Full Cleanup)"].Callback()
+assertEq(#envRM.restockMinigameFires, firesBeforeClean + 1, "Delete GUI stops active auto restock session")
+assertEq(envRM.restockMinigameFires[#envRM.restockMinigameFires].id, "rs-clean", "Stops rs-clean")
+assertEq(envRM.restockMinigameRemote.OnClientEvent.CountConnected(), 0, "envRM RestockMinigameRemote disconnected")
+envRM.stepTasks(3)
+assertEq(#envRM.spawned, 0, "envRM background loops exited cleanly")
 
 os.clock = origClock
 print("ALL_TESTS_PASSED")

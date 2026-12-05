@@ -1,17 +1,19 @@
 # TECHNICAL_HANDOFF.md — Zach's Service Station
 
-Dokumen ini berisi seluruh konteks arsitektur, peta baris kode, kontrak internal 5 modul game asli, aturan anti-cheat/sintaks, serta prosedur pengujian otomatis agar pengembangan [zach_service_station.lua](./zach_service_station.lua) dapat langsung dilanjutkan di conversation atau AI lain tanpa kehilangan konteks.
+Dokumen ini berisi seluruh konteks arsitektur, peta baris kode, kontrak internal 6 modul game asli, aturan anti-cheat/sintaks, serta prosedur pengujian otomatis agar pengembangan [zach_service_station.lua](./zach_service_station.lua) dapat langsung dilanjutkan di conversation atau AI lain tanpa kehilangan konteks.
 
 ---
 
 ## 1. Ringkasan Proyek & Status Terkini
 
-- **File Target Utama**: `zach_service_station.lua` (**2,907 baris**, single-file Roblox Luau script yang tetap 100% valid di **Lua 5.4.8**).
+- **File Target Utama**: `zach_service_station.lua` (**3,304 baris**, single-file Roblox Luau script yang tetap 100% valid di **Lua 5.4.8**).
 - **UI Framework**: Rayfield (`https://sirius.menu/rayfield`), 4 tab, `ConfigurationSaving` ke `ZachServiceStation/MainConfig`.
-- **Unit Test Harness**: `verify_zach.lua` (**14 test end-to-end** dengan mock Roblox API + deterministic mock `os.clock` + static legacy symbol audit).
+- **Unit Test Harness**: `verify_zach.lua` (**16 test end-to-end** dengan mock Roblox API + deterministic mock `os.clock` + static legacy symbol audit).
 - **Status Fitur Aktif**:
   - **Auto Cashier Anti-Cancel**: Deteksi customer valid (`Register.Items` non-`Abandoned` + `CustomerId` valid & non-`Stealing` di `Workspace.Misc.Customers`), single-toggle (`AutoCashier`), auto-hit `MinigameRemote`, tracking `CheckoutVisual`, dan hanya keluar setelah event resmi `"Idle"` server + `Idle Exit Delay` (`0.5s–5s`, default `1.5s`).
-  - **Urgent Auto Drink BloxBull (Priority 0)**: Saat `Stamina <= BloxBullMinStamina` & stok vendor tersedia & non-`TutorialMode`, langsung memutus sesi `Checkout` (`StopScanning`) dan `Crank` (`Stop`), langsung membuang `CarryingTrash` ke `Dumpster`, lalu minum `BuyBloxBull` mendahului semua tugas lain.
+  - **Auto Restock Rak + Auto Minigame (1 Toggle + Gamepass Detection)**: Menggunakan 1 toggle (`AutoRestockToggle`); membaca `Session.Bypass` dari `DeliveryAndHandling.Minigame.MinigameRemote` secara otomatis (`Bypass == true` = punya gamepass → auto-QTE mati; `Bypass == false` = tanpa gamepass → auto-hit multi-item konveyor di `Heartbeat` + patuh `InputRecovery`, serta otomatis `"Stop"` jika Urgent BloxBull, Toggle OFF, Pause `G`, atau `Delete GUI`).
+  - **Urgent Auto Drink BloxBull (Priority 0)**: Saat `Stamina <= BloxBullMinStamina` & stok vendor tersedia & non-`TutorialMode`, langsung memutus sesi `Checkout` (`StopScanning`), `Crank` (`Stop`), maupun `Restock` (`Stop` termasuk lewat `Heartbeat` saat `PlaceAtShelf` menahan thread), langsung membuang `CarryingTrash` ke `Dumpster`, lalu minum `BuyBloxBull` mendahului semua tugas lain.
+  - **Auto Claim Paycheck (Passive Background)**: Terintegrasi ke `ReplicatedStorage.TimePayout.Event` & `ReplicatedStorage.Paycheck.Event` (`ClaimType == "Playtime"`, skip `"Daily Wage"`, hormati `TimePayout_Eligible`, auto-`Sync` saat `Ready` tanpa token, dan backoff `5s` saat gagal) — berjalan pasif sebelum `isPlayerBusy` tanpa memotong Checkout/Crank.
   - **FuelHandler**, **JanitorHandler**, **DeliveryAndHandling (2-Tahap)**, **CrankController (`Protocol = 4`)**, **AutoStopThief**, **ESP Highlight (maks. 25)**, **Instant ProximityPrompt**, **Anti-AFK**, **Debug Prompt Scanner**, dan **Full Cleanup**.
 - **Sistem Legacy yang Sudah Dihapus Permanen** *(JANGAN dihidupkan kembali)*:
   - Legacy `Workspace:FindFirstChild("Checkouts")` item-by-item prompt scanner (`getRegisterClosestTo`, `getItemsFromRegister`, `getEnabledPromptsInItem`, `hasEnabledPromptsInItems`, `findRegisterWithItems`, `isPromptWithinRange`, `executeCheckoutItems`, `isDescendantOfCheckouts`).
@@ -53,7 +55,7 @@ flowchart TD
 
 | Urutan | Modul / Sistem | Fungsi Eksekutor | Kondisi Pemicu Utama |
 |---|---|---|---|
-| **Pre-Busy Guard** | Transition & Busy | `isStationTransitioning`, `isPlayerBusy` | Memblokir tugas baru saat `CrankSessionId ~= nil`, `CheckoutSessionId ~= nil`, `Anchored == true`, `ProximityPromptService.Enabled == false`, atau `LocalPlayer:GetAttribute("TaskLock")` ada di `BUSY_TASK_LOCKS`. |
+| **Pre-Busy Guard** | Transition & Busy | `isStationTransitioning`, `isPlayerBusy` | Memblokir tugas baru saat `CrankSessionId ~= nil`, `CheckoutSessionId ~= nil`, `RestockSessionId ~= nil`, `Anchored == true`, `ProximityPromptService.Enabled == false`, atau `LocalPlayer:GetAttribute("TaskLock")` ada di `BUSY_TASK_LOCKS`. |
 | **Priority 0 (Urgent)** | `ProductHandler` (BloxBull) | `hasUrgentBloxBull`, `runBloxBullStep` | `AutoBuyBloxBull`, bukan `TutorialMode`, cooldown habis, `Stamina <= BloxBullMinStamina`, `Vendors.Available > 0`, vendor tidak `InUse`. |
 | **Priority 0.25** | `JanitorHandler` (Hand-Free) | `runDisposeTrashStep` | `AutoClean` dan `CarryingTrash == true` serta (`CarryingTrash_Amount >= 2` atau tidak ada `TrashBin` siap). |
 | **Priority 0.5** | `ProductHandler` (Thief) | `runStopThiefStep` | `AutoStopThief` dan NPC di `Workspace.Misc.Customers` punya `Stealing == true`. |
@@ -73,23 +75,24 @@ flowchart TD
 |---|---|---|
 | `L1–L18` | Header & Services | `Players`, `Workspace`, `VirtualUser`, `CollectionService`, `ReplicatedStorage`, `ProximityPromptService`, `RunService`, `LocalPlayer` |
 | `L19–L65` | Constants & Config | `CONFIG_FOLDER`, `MAX_HIGHLIGHTS`, `ESP_COLORS`, `BUSY_TASK_LOCKS`, `EXACT_PROMPT_CATEGORY`, `STATION_CATEGORY_ORDER`, `STATION_KEYWORDS` |
-| `L66–L157` | State, Lifecycle & Connection Tracker | Toggle flags, `Crank*` state, `Checkout*` state (`CheckoutIsIdle`, `CheckoutVisualMode`, `CheckoutIdleSince`, `CheckoutAutoManaged`), `Stats`, `trackConnection` |
-| `L158–L235` | Character & State Guards | `getCharacterParts`, `getCharacterRootPart`, `isStationTransitioning`, `isPlayerBusy`, `isCarryingTrash`, `getCarryingBox`, `getWorkCFrame` |
-| `L236–L440` | Prompt Cache & Classification | `isInsidePlayerCharacter`, `getPromptWorldPosition`, `getPromptAdornee`, `classifyPrompt`, `registerPrompt`, `unregisterPrompt`, `applyInstantPrompts`, `restoreAllPrompts`, `safeFirePrompt`, `getTaggedSafe` |
-| `L441–L501` | UI & Movement Helpers | `getTotalActions`, `updateStatusUI`, `teleportIfAllowed`, `isWithinDistance` |
-| `L502–L799` | FuelHandler Integration | `hasEnoughFuelForCar`, `findFinishFuelTarget`, `findRefuelTarget`, `findRepairPumpTarget`, `findCleaningKitPrompt`, `findWindshieldTarget`, `runPumpStep`, `runRepairPumpStep`, `runWindshieldStep` |
-| `L800–L1063` | JanitorHandler Integration | `isToiletInUse`, `findDumpsterTarget`, `findTrashBinTarget`, `getDynamicMinDirt`, `isCleanPromptValid`, `getCleanWorkCFrame`, `findCleanTarget`, `runDisposeTrashStep`, `runJanitorStep` |
-| `L1064–L1226` | DeliveryAndHandling Integration | `getBoxFunc`, `findBoxForProduct`, `findShelfSurfaceNeedingStock`, `runRestockStep` |
-| `L1227–L1487` | CrankController Integration | `isValidCrankCycle`, `onCrankClientEvent`, `ensureCrankRemoteBound`, `stepAutoCrankMinigame`, `stopCrankSession`, `needsElectricityCrank`, `isCrankGeneratorPrompt`, `findCrankGeneratorTarget`, `runAutoStartCrankStep` |
-| `L1488–L1901` | ProductHandler Integration | `getMainRemote`, `onCheckoutMinigameEvent`, `ensureCheckoutMinigameRemoteBound`, `stepAutoCheckoutMinigame`, `stopCheckoutSession`, `isValidWaitingItem`, `countPendingRegisterItems`, `isRealRegisterAvailable`, `findRealCheckoutTarget`, `findStealingCustomer`, `runStopThiefStep`, `needsBloxBull`, `findBloxBullVendor`, `hasUrgentBloxBull`, `runBloxBullStep` |
-| `L1902–L2116` | ESP / Highlight Manager | `clearHighlights`, `refreshHighlights` (kandidat dari tag asli + `TrackedPrompts`, sort jarak, cap `<= 25`) |
-| `L2117–L2342` | Checkout Entry & Main Loops | `runCheckoutStep`, `task.spawn` Scheduler Loop (`L2164–L2332`), `task.spawn` ESP Refresh Loop (`L2334–L2341`, interval `0.5s`) |
-| `L2343–L2540` | Events, Debug Scanner & Cleanup | `CharacterAdded`, `LocalPlayer.Idled`, `runDebugPromptScan`, `fullCleanup` |
-| `L2541–L2907` | Rayfield UI (4 Tabs) | `Tab 1 Checkout` (`L2556`), `Tab 2 Station Auto` (`L2605`), `Tab 3 Player & ESP` (`L2716`), `Tab 4 Settings & Debug` (`L2842`), `LoadConfiguration` (`L2906`) |
+| `L66–L179` | State, Lifecycle & Connection Tracker | Toggle flags (`AutoCashier`, `AutoRestock`, `AutoClaimPaycheck`, dll.), `Crank*`, `Restock*`, `Checkout*`, `TimePayout*`/`Paycheck*` state, `Stats` (+ `Paycheck`), forward refs (`hasUrgentBloxBull`), `trackConnection` |
+| `L180–L260` | Character & State Guards | `getCharacterParts`, `getCharacterRootPart`, `isStationTransitioning`, `isPlayerBusy` (+ `"Restocking"`), `isCarryingTrash`, `getCarryingBox`, `getWorkCFrame` |
+| `L261–L465` | Prompt Cache & Classification | `isInsidePlayerCharacter`, `getPromptWorldPosition`, `getPromptAdornee`, `classifyPrompt`, `registerPrompt`, `unregisterPrompt`, `applyInstantPrompts`, `restoreAllPrompts`, `safeFirePrompt`, `getTaggedSafe` |
+| `L466–L527` | UI & Movement Helpers | `getTotalActions`, `updateStatusUI`, `teleportIfAllowed`, `isWithinDistance` |
+| `L528–L825` | FuelHandler Integration | `hasEnoughFuelForCar`, `findFinishFuelTarget`, `findRefuelTarget`, `findRepairPumpTarget`, `findCleaningKitPrompt`, `findWindshieldTarget`, `runPumpStep`, `runRepairPumpStep`, `runWindshieldStep` |
+| `L826–L1089` | JanitorHandler Integration | `isToiletInUse`, `findDumpsterTarget`, `findTrashBinTarget`, `getDynamicMinDirt`, `isCleanPromptValid`, `getCleanWorkCFrame`, `findCleanTarget`, `runDisposeTrashStep`, `runJanitorStep` |
+| `L1090–L1435` | DeliveryAndHandling & Minigame | `getBoxFunc`, `findBoxForProduct`, `findShelfSurfaceNeedingStock`, `onRestockMinigameEvent`, `ensureRestockMinigameRemoteBound`, `stopRestockSession`, `stepAutoRestockMinigame`, `runRestockStep` |
+| `L1436–L1696` | CrankController Integration | `isValidCrankCycle`, `onCrankClientEvent`, `ensureCrankRemoteBound`, `stepAutoCrankMinigame`, `stopCrankSession`, `needsElectricityCrank`, `isCrankGeneratorPrompt`, `findCrankGeneratorTarget`, `runAutoStartCrankStep` |
+| `L1697–L2110` | ProductHandler Integration | `getMainRemote`, `onCheckoutMinigameEvent`, `ensureCheckoutMinigameRemoteBound`, `stepAutoCheckoutMinigame`, `stopCheckoutSession`, `isValidWaitingItem`, `countPendingRegisterItems`, `isRealRegisterAvailable`, `findRealCheckoutTarget`, `findStealingCustomer`, `runStopThiefStep`, `needsBloxBull`, `findBloxBullVendor`, `hasUrgentBloxBull`, `runBloxBullStep` |
+| `L2111–L2249` | Paycheck / TimePayout Integration | `enqueuePaycheckToken`, `removePendingPaycheckToken`, `onPaycheckReceiptEvent`, `onTimePayoutEvent`, `ensurePaycheckRemotesBound`, `stepAutoClaimPaycheck` |
+| `L2250–L2464` | ESP / Highlight Manager | `clearHighlights`, `refreshHighlights` (kandidat dari tag asli + `TrackedPrompts`, sort jarak, cap `<= 25`) |
+| `L2465–L2707` | Checkout Entry & Main Loops | `runCheckoutStep`, `task.spawn` Scheduler Loop (`L2512–L2697`, pasif Paycheck claim + BloxBull preemption), `task.spawn` ESP Refresh Loop (`L2699–L2706`) |
+| `L2708–L2920` | Events, Debug Scanner & Cleanup | `CharacterAdded`, `LocalPlayer.Idled`, `runDebugPromptScan`, `fullCleanup` |
+| `L2921–L3304` | Rayfield UI (4 Tabs) | `Tab 1 Checkout` (`L2936`), `Tab 2 Station Auto` (`L2986`), `Tab 3 Player & ESP` (`L3101`), `Tab 4 Settings & Debug` (`L3236`), `LoadConfiguration` (`L3303`) |
 
 ---
 
-## 4. Kontrak Internal 5 Modul Asli Game
+## 4. Kontrak Internal 6 Modul Asli Game
 
 *(Source code server/client game aslinya tidak disimpan di repository ini; rangkuman di bawah berasal dari hasil dekompilasi modul asli game yang diverifikasi di sesi pengembangan.)*
 
@@ -141,7 +144,10 @@ flowchart TD
   - `DisplayOnly ~= true`, `Content == productName`, `Amount > 0`, `box.Parent:GetAttribute("Locked") ~= true`.
   - Prompt `ProximityPos.PickUp`.
 - **Box Di Tangan**: `character:FindFirstChild("RestockBox")` dengan attribute `Content` dan `Amount`.
-- **Taruh ke Rak (Stage 2)**: `ReplicatedStorage.Remotes.BoxFunc:InvokeServer("PlaceAtShelf", { shelf, validPart })`.
+- **Taruh ke Rak (Stage 2) & Conveyor Minigame**:
+  - `ReplicatedStorage.Remotes.BoxFunc:InvokeServer("PlaceAtShelf", { shelf, validPart })` **menahan (yield)** coroutine pemanggil hingga minigame selesai (saat `Bypass == false`).
+  - Remote minigame: `ReplicatedStorage.DeliveryAndHandling.Minigame.MinigameRemote` (`OnClientEvent`: `"Session"` berisi `{ Id, Bypass, ItemName, CanOfferAvoidMinigames }`, multi-item `"Cycle"` paralel dengan `Sequence`/`HitStart`/`HitEnd`/`TargetTime`/`Deadline`, `"InputRecovery"` dengan `EndTime`, `"Result"`, `"Recovery"`, dan `"End"`).
+  - Client `FireServer`: `"Attempt", sessionId, sequence, serverTime` (tepat di `[TargetTime/center, HitEnd]` dan `serverTime >= InputRecovery.EndTime`) serta `"Stop", sessionId`. Note: Preemption Urgent BloxBull untuk minigame restock WAJIB dicek di `RunService.Heartbeat` karena scheduler utama tertahan oleh `BoxFunc:InvokeServer`.
 
 ### E. `CrankController`
 - **Remote**: `ReplicatedStorage.Remotes.CrankGenerator` (`Protocol = 4`).
@@ -150,6 +156,13 @@ flowchart TD
   - Tap minigame: `CrankRemote:FireServer("Tap", CrankSessionId, pkt.Cycle, Workspace:GetServerTimeNow())` (dipicu saat `diff <= halfWindow * 0.45` atau melewati target dalam `halfWindow * 0.9`).
   - Keluar darurat (dipakai Urgent BloxBull): `CrankRemote:FireServer("Stop", CrankSessionId)`.
 - **Listrik & Generator**: `Workspace.Dynamic.FuelTanks` (`Electricity`, `Electricity_Max`); cek `Stamina >= CrankMinStamina` (`25`); model bernama mengandung `"FuelStorage_Cranker"` dengan preferensi `"FuelStorage_Cranker_Upgraded"`.
+
+### F. `Paycheck` & `TimePayout`
+- **Remotes**:
+  - `ReplicatedStorage.TimePayout.Event` (`RemoteEvent`): client mengirim `"Sync"` atau `"Claim", token`; server membalas `"ClaimResult", { Token, Ok, Error }`.
+  - `ReplicatedStorage.Paycheck.Event` (`RemoteEvent`): server mengirim receipt `{ Id, ClaimType, Amount, Reason, Author, ... }`. Hanya `ClaimType == "Playtime"` dengan `Id` string valid yang diklaim via `TimePayout` (`Reason == "Daily Wage"` diabaikan oleh script karena `Paycheck` server juga menolak / non-playtime receipt cukup diselesaikan di UI).
+- **`LocalPlayer` Attributes**: `TimePayout_Ready` (`boolean`), `TimePayout_Token` (`string`), `TimePayout_Eligible` (`boolean`, bila `false` perlu join group Roblox), `TimePayout_Amount`, `TimePayout_Rate`, `TimePayout_NextAt`.
+- **Aturan Client**: Gunakan claim timeout `10s`, cooldown antar claim sukses `0.35s`, `Sync` throttle `2.5s` (saat `Ready` tetapi token kosong), dan backoff `5s` saat `ClaimResult` `Ok == false`.
 
 ---
 
@@ -181,12 +194,14 @@ lua verify_zach.lua
 `verify_zach.lua` menggunakan:
 - **Static Legacy Audit**: Memastikan simbol-simbol legacy (`PosKasir1`, `PosKasir2`, `positions.json`, `ScanAllRegisters`, `ScanDelay`, `getRegisterClosestTo`, `executeCheckoutItems`, `AutoCheckoutMinigameToggle`, `hasPendingStationWork`, `HttpService`, dll.) tidak muncul kembali.
 - **Deterministic Mock `os.clock`**: Memungkinkan pengujian delay/cooldown/debounce (`Idle Exit Delay` 1.5s, `CheckoutStartCooldown` 1s, `BloxBullCooldown` 8s, `0.6s` stop debounce) secara instan tanpa `sleep`.
-- **14 Suite Unit Test (`TEST 1` – `TEST 14`)**:
+- **16 Suite Unit Test (`TEST 1` – `TEST 16`)**:
   - `TEST 1–3`: UI tabs & config, Wait-for-Customer guard (kosong/`Abandoned`/orphan `CustomerId`/`Stealing`), single-toggle Teleport + `StartScanning` + Minigame `Attempt`.
   - `TEST 4–5`: Anti-cancel mid-scan (`CheckoutVisual` `Preparing`/`Pickup`/`Scan`, `Bypass`, gap `Result → Idle` dengan `Register.Items = 0` sementara `AutoPump` + `StopThief` + `Checkout_2` aktif), full `1.5s` delay + pembatalan countdown bila item baru masuk.
   - `TEST 6–7`: Safe exit Toggle OFF / Pause `G`, proteksi sesi manual, dan `AutoTeleport = false` terhadap jarak kasir.
   - `TEST 8–13`: Instant ProximityPrompt + restore, Guards (`TaskLock`/`Anchored`/`ProximityPromptService`), FuelHandler, JanitorHandler + Delivery 2-Step Restock, CrankGenerator (`Protocol = 4`) + `AutoStopThief` + `AutoBuyBloxBull`, ESP `<= 25` Highlight, Keybinds `F`/`G`, Anti-AFK, Debug Scanner, Full Cleanup (`#spawned == 0`, semua signal `0`).
   - `TEST 14`: Urgent BloxBull Preemption — memutus Checkout di tengah `"Scan"`, memutus Crank aktif, menghormati stok vendor `0`, serta membuang 1 kantong sampah langsung ke `Dumpster` sebelum minum `BuyBloxBull`.
+  - `TEST 15`: Auto Claim Paycheck — guard `TimePayout_Eligible == false`, auto-`Sync` saat `Ready` tanpa token, passive `Claim` saat Checkout aktif tanpa memutus Checkout, stacked Playtime receipts (abaikan `"Daily Wage"` & non-Playtime), backoff `5s` saat `ClaimResult` gagal, serta disconnect semua remote saat `Delete GUI`.
+  - `TEST 16`: Auto Restock Minigame — 1 toggle (`AutoRestockToggle`), `Bypass == true` (punya gamepass) tidak mengirim `Attempt`, `Bypass == false` menembak multi-item konveyor tepat di window sambil patuh `InputRecovery`, Urgent BloxBull memicu `"Stop"` lewat `Heartbeat`, proteksi sesi manual saat toggle OFF, dan disconnect bersih pada `Delete GUI`.
 
 ---
 
@@ -197,7 +212,7 @@ Salin prompt di bawah ini saat memulai sesi atau conversation baru dengan AI:
 ```text
 Saya sedang melanjutkan pengembangan script Roblox `zach_service_station.lua` di `d:\script\`.
 Sebelum membaca atau mengedit kode apa pun:
-1. Baca `d:\script\TECHNICAL_HANDOFF.md` secara menyeluruh untuk memahami arsitektur, peta baris kode, kontrak 5 modul internal game asli, pantangan anti-cheat/sintaks Lua 5.4+Luau, serta aturan git staging.
+1. Baca `d:\script\TECHNICAL_HANDOFF.md` secara menyeluruh untuk memahami arsitektur, peta baris kode, kontrak 6 modul internal game asli, pantangan anti-cheat/sintaks Lua 5.4+Luau, serta aturan git staging.
 2. Setelah melakukan perubahan pada `d:\script\zach_service_station.lua`, wajib jalankan:
    `luac -p zach_service_station.lua` (harus SYNTAX_OK) dan `lua verify_zach.lua` (harus ALL_TESTS_PASSED, dan tambah/update test baru jika ada perilaku baru).
 
