@@ -349,7 +349,12 @@ local function resetWorldAndRun()
 		Character = char,
 		CharacterAdded = newSignal(),
 		Idled = newSignal(),
-		Attributes = { Stamina = 80 },
+		Attributes = {
+			Stamina = 80,
+			Money = 300,
+			Permission_PuchaseStock = true,
+			Permission_CommissionBypass = true,
+		},
 		GetAttribute = function(self, k) return self.Attributes[k] end,
 		SetAttribute = function(self, k, v) self.Attributes[k] = v end,
 	}
@@ -435,6 +440,17 @@ local function resetWorldAndRun()
 		return true
 	end
 
+	local shopFuncInvokes = {}
+	local shopFuncResult = true
+	local shopFunc = makeInstance("RemoteFunction", "ShopFunc", remotesFolder)
+	shopFunc.InvokeServer = function(_, action, payload)
+		table.insert(shopFuncInvokes, { action = action, payload = payload })
+		return shopFuncResult
+	end
+
+	local assetsFolder = makeInstance("Folder", "Assets", replicatedStorage)
+	local productsFolder = makeInstance("Folder", "Products", assetsFolder)
+
 	local virtualUserClicks = 0
 	local virtualUserSvc = {
 		CaptureController = function() end,
@@ -442,12 +458,16 @@ local function resetWorldAndRun()
 	}
 
 	-- Dynamic station structures
+	Workspace:SetAttribute("Day", 1)
+	Workspace:SetAttribute("GameClockTime", 12)
 	local dynamic = makeInstance("Folder", "Dynamic", Workspace)
 	local fuelTanks = makeInstance("Folder", "FuelTanks", dynamic)
 	fuelTanks:SetAttribute("Gasoline87", 100)
 	fuelTanks:SetAttribute("Electricity", 10)
 	fuelTanks:SetAttribute("Electricity_Max", 100)
 	local station = makeInstance("Folder", "Station", dynamic)
+	station:SetAttribute("Money", 500)
+	station:SetAttribute("EstBills", 50)
 	local toilet = makeInstance("Model", "Toilet", station)
 	toilet:SetAttribute("InUse", false)
 	local toiletPart = makeInstance("Part", "Bowl", toilet)
@@ -672,6 +692,19 @@ local function resetWorldAndRun()
 						uiState.controls[cfg.Flag or cfg.Name] = obj
 						return obj
 					end
+					function tab:CreateDropdown(cfg)
+						local obj = {
+							Name = cfg.Name,
+							Value = cfg.CurrentOption,
+							Callback = cfg.Callback,
+							Set = function(self, v)
+								self.Value = v
+								cfg.Callback(v)
+							end,
+						}
+						uiState.controls[cfg.Flag or cfg.Name] = obj
+						return obj
+					end
 					function tab:CreateKeybind(cfg)
 						uiState.controls[cfg.Flag or cfg.Name] = cfg
 						return cfg
@@ -759,6 +792,11 @@ local function resetWorldAndRun()
 		spawned = spawned,
 		firedPrompts = firedPrompts,
 		boxFuncInvokes = boxFuncInvokes,
+		shopFunc = shopFunc,
+		shopFuncInvokes = shopFuncInvokes,
+		setShopFuncResult = function(v) shopFuncResult = v end,
+		productsFolder = productsFolder,
+		stationFolder = station,
 		crankFires = crankFires,
 		crankRemote = crankRemote,
 		mainRemoteFires = mainRemoteFires,
@@ -817,11 +855,15 @@ end
 
 -- TEST 1: UI Tabs & Cleaned Controls
 local env = resetWorldAndRun()
-assertEq(#env.uiState.tabs, 4, "4 tabs created")
+assertEq(#env.uiState.tabs, 5, "5 tabs created")
 assertTrue(env.uiState.windowOpts.ConfigurationSaving.Enabled, "ConfigSaving enabled")
 assertTrue(env.uiState.loadedConfig, "LoadConfiguration called")
 assertTrue(env.uiState.controls.AutoCashierToggle ~= nil, "AutoCashierToggle present")
 assertTrue(env.uiState.controls.CheckoutIdleExitSlider ~= nil, "CheckoutIdleExitSlider present")
+assertTrue(env.uiState.controls.AutoBuyLowStockToggle ~= nil, "AutoBuyLowStockToggle present")
+assertTrue(env.uiState.controls.AutoBuyDiscountToggle ~= nil, "AutoBuyDiscountToggle present")
+assertTrue(env.uiState.controls.AutoBuyPaymentDropdown ~= nil, "AutoBuyPaymentDropdown present")
+assertTrue(env.uiState.controls.AutoBuyBillsBufferSlider ~= nil, "AutoBuyBillsBufferSlider present")
 assertEq(env.uiState.controls.AutoCheckoutMinigameToggle, nil, "Legacy AutoCheckoutMinigameToggle removed")
 assertEq(env.uiState.controls.ScanAllRegistersToggle, nil, "Legacy ScanAllRegistersToggle removed")
 assertEq(env.uiState.controls.DelaySlider, nil, "Legacy DelaySlider removed")
@@ -1498,6 +1540,145 @@ assertEq(envRM.restockMinigameFires[#envRM.restockMinigameFires].id, "rs-clean",
 assertEq(envRM.restockMinigameRemote.OnClientEvent.CountConnected(), 0, "envRM RestockMinigameRemote disconnected")
 envRM.stepTasks(3)
 assertEq(#envRM.spawned, 0, "envRM background loops exited cleanly")
+
+-- TEST 17: Budget-Aware Auto Buy Stock, Diskon, Bills & Shift Profit
+local function addShopProduct(parent, name, category, unlocked, cap, stored, incoming, discount)
+	local p = makeInstance("Folder", name, parent)
+	p:SetAttribute("Category", category)
+	p:SetAttribute("Unlocked", unlocked)
+	p:SetAttribute("StorageCapacity", cap)
+	p:SetAttribute("StoredQuantity", stored)
+	p:SetAttribute("IncomingStock", incoming or 0)
+	p:SetAttribute("Discount", discount or 0)
+	return p
+end
+
+-- 17a: General 50% fill target vs Fuel 100% full stock + IncomingStock dedup + Hidden/Locked/Garage filters
+local envS = resetWorldAndRun()
+envS.stationFolder:SetAttribute("Money", 1000)
+envS.stationFolder:SetAttribute("EstBills", 50) -- 120% buffer = 60, reserve = 50 -> disposable = 890
+local pWater = addShopProduct(envS.productsFolder, "Water", "General", true, 100, 10, 0, 0) -- target 50% -> +40 ($28)
+local pBread = addShopProduct(envS.productsFolder, "Bread Bun", "General", true, 100, 10, 40, 0) -- effective 50 -> skipped
+local pGas = addShopProduct(envS.productsFolder, "Gasoline87", "Fuel", true, 250, 20, 0, 0) -- fuel target 100% -> +230 ($138)
+addShopProduct(envS.productsFolder, "Electricity", "Fuel", true, 250, 0, 0, 0) -- Hidden -> skipped
+addShopProduct(envS.productsFolder, "Cake", "General", false, 100, 0, 0, 0) -- Unlocked=false -> skipped
+addShopProduct(envS.productsFolder, "Mirror (Left)", "Garage", true, 24, 0, 0, 0) -- Garage OFF -> skipped
+
+envS.uiState.controls.AutoBuyMaxCyclePctSlider:Set(100)
+envS.uiState.controls.AutoBuyLowStockToggle:Set(true)
+envS.stepTasks(2)
+
+assertEq(#envS.shopFuncInvokes, 1, "TEST 17a sends 1 order")
+assertEq(envS.shopFuncInvokes[1].action, "SendOrder", "Action is SendOrder")
+local cart17a = envS.shopFuncInvokes[1].payload[1]
+assertEq(cart17a["Water"], 40, "General fills to TargetFillLow 50% (40 bought, not 100%)")
+assertEq(cart17a["Gasoline87"], 230, "Fuel fills to 100% full stock (230 bought)")
+assertEq(cart17a["Bread Bun"], nil, "IncomingStock prevents double-ordering Bread Bun")
+assertEq(cart17a["Electricity"], nil, "Hidden product Electricity skipped")
+assertEq(cart17a["Cake"], nil, "Locked product Cake skipped")
+assertEq(cart17a["Mirror (Left)"], nil, "Garage product skipped when CatGarage OFF")
+
+-- 17b: Auto Buy Diskon (60% target) + Strict Discount Budget Cap (no rollover into Discount)
+pWater:SetAttribute("StoredQuantity", 100)
+pBread:SetAttribute("StoredQuantity", 100)
+pBread:SetAttribute("IncomingStock", 0)
+pGas:SetAttribute("StoredQuantity", 250)
+local pBurger = addShopProduct(envS.productsFolder, "Hamburger", "General", true, 100, 26, 0, 0.25) -- 26>25 (no low trigger), price=2*0.75=1.50, target 60% wants +34 ($51)
+
+envS.stationFolder:SetAttribute("Money", 200) -- bills(60)+reserve(50)=110 -> disposable=90
+envS.uiState.controls.AutoBuyBudgetGeneralSlider:Set(50)
+envS.uiState.controls.AutoBuyBudgetFuelSlider:Set(40)
+envS.uiState.controls.AutoBuyBudgetDiscountSlider:Set(10) -- strictly 10% of $90 = $9.00
+envS.uiState.controls.AutoBuyDiscountToggle:Set(true)
+envS.advanceClock(5.0)
+envS.uiState.controls["Cek & Beli Stock Sekarang"].Callback()
+
+assertEq(#envS.shopFuncInvokes, 2, "TEST 17b sends discount order")
+local cart17b = envS.shopFuncInvokes[2].payload[1]
+assertEq(cart17b["Hamburger"], 6, "Strict Discount Cap limits Hamburger to $9.00 (6 units @ $1.50) even though Fuel/General spent $0")
+
+-- 17c: Selective Rollover (unused Fuel budget flows into General Low Stock, staying <= CycleBudget)
+pBurger:SetAttribute("StoredQuantity", 100)
+pBurger:SetAttribute("Discount", 0)
+pWater:SetAttribute("StoredQuantity", 0) -- wants 50 units = $35.00
+envS.uiState.controls.AutoBuyDiscountToggle:Set(false)
+envS.uiState.controls.AutoBuyBudgetGeneralSlider:Set(40) -- 40% of $60 = $24 (only 34 Water)
+envS.uiState.controls.AutoBuyBudgetFuelSlider:Set(60) -- 60% of $60 = $36 unused -> should rollover to cover remaining 16 Water!
+envS.stationFolder:SetAttribute("Money", 170) -- bills(60)+reserve(50)=110 -> disposable=60
+envS.advanceClock(5.0)
+envS.uiState.controls["Cek & Beli Stock Sekarang"].Callback()
+
+assertEq(#envS.shopFuncInvokes, 3, "TEST 17c sends rollover order")
+assertEq(envS.shopFuncInvokes[3].payload[1]["Water"], 50, "Selective rollover fills Water to Target 50% ($35 <= $60)")
+
+-- 17d: All-day EstBills Buffer (120%) + Reserve Money protection at midday (12:00)
+pWater:SetAttribute("StoredQuantity", 0)
+envS.stationFolder:SetAttribute("Money", 120) -- 120 - (50*1.2=60) - 50 = $10 disposable
+envS.uiState.controls.AutoBuyMaxCyclePctSlider:Set(60) -- 60% of $10 = $6.00 limit (max 8 Water @ $0.70 = $5.60)
+envS.advanceClock(5.0)
+envS.uiState.controls["Cek & Beli Stock Sekarang"].Callback()
+
+assertEq(#envS.shopFuncInvokes, 4, "TEST 17d sends bills-protected order")
+assertEq(envS.shopFuncInvokes[4].payload[1]["Water"], 8, "EstBills buffer 120% + Reserve caps cycle order at $6.00 (8 Water)")
+
+-- 17e: ROI Tie-Breaker Priority when two products are equally empty (0/100) under tight budget
+pWater:SetAttribute("StoredQuantity", 100)
+pBread:SetAttribute("StoredQuantity", 0) -- Buy 0.45, Sell 1.20 -> ROI 167%
+local pGum = addShopProduct(envS.productsFolder, "Bubble Gum", "General", true, 100, 0, 0, 0) -- Buy 0.65, Sell 1.35 -> ROI 108%
+envS.stationFolder:SetAttribute("Money", 120) -- disposable = $10
+envS.uiState.controls.AutoBuyMaxCyclePctSlider:Set(50) -- CycleBudget = $5.00
+envS.advanceClock(5.0)
+envS.uiState.controls["Cek & Beli Stock Sekarang"].Callback()
+
+assertEq(#envS.shopFuncInvokes, 5, "TEST 17e sends ROI-prioritized order")
+local cart17e = envS.shopFuncInvokes[5].payload[1]
+assertEq(cart17e["Bread Bun"], 11, "Higher ROI Bread Bun prioritized first (11 units @ $0.45 = $4.95)")
+assertEq(cart17e["Bubble Gum"], nil, "Lower ROI Bubble Gum waits for next cycle")
+
+-- 17f: Anti-Markup Guard + Payment Fallback Auto->Wallet + TutorialMode Guard
+pBread:SetAttribute("StoredQuantity", 100)
+pGum:SetAttribute("StoredQuantity", 100)
+local pPizza = addShopProduct(envS.productsFolder, "Pizza", "General", true, 100, 5, 0, -0.20) -- Markup with stock=5 -> skip!
+envS.stationFolder:SetAttribute("Money", 500)
+envS.advanceClock(5.0)
+envS.uiState.controls["Cek & Beli Stock Sekarang"].Callback()
+assertEq(#envS.shopFuncInvokes, 5, "Markup item with stock > 0 is NOT bought")
+
+-- When stock == 0, emergency buy IS allowed; test Auto->Wallet fallback when Purchase permission false
+pPizza:SetAttribute("StoredQuantity", 0)
+envS.localPlayer:SetAttribute("Permission_PuchaseStock", false)
+envS.uiState.controls.AutoBuyPaymentDropdown:Set({ "Auto (Station -> Wallet)" })
+envS.advanceClock(5.0)
+envS.uiState.controls["Cek & Beli Stock Sekarang"].Callback()
+assertEq(#envS.shopFuncInvokes, 6, "Emergency 0-stock order fires via Wallet fallback")
+assertEq(envS.shopFuncInvokes[6].payload[3], true, "useWallet flag is true on Wallet fallback")
+
+-- TutorialMode blocks Auto Buy Stock
+pPizza:SetAttribute("StoredQuantity", 100)
+pWater:SetAttribute("StoredQuantity", 0)
+Workspace:SetAttribute("TutorialMode", true)
+envS.advanceClock(5.0)
+envS.uiState.controls["Cek & Beli Stock Sekarang"].Callback()
+assertEq(#envS.shopFuncInvokes, 6, "TutorialMode blocks Auto Buy Stock")
+Workspace:SetAttribute("TutorialMode", false)
+
+-- 17g: Shift Profit & Bills UI + Day Change Auto-Reset + Cleanup
+local profitText1 = envS.uiState.controls["Proyeksi Profit & Bills (1 Shift)"].Content
+assertTrue(string.find(profitText1, "Hari ke-1", 1, true) ~= nil, "Shift panel shows Day 1")
+assertTrue(string.find(profitText1, "Order Shift: 6x", 1, true) ~= nil, "Shift panel tracks 6 orders")
+assertTrue(string.find(profitText1, "Est. Bills: $50.00 (Buffer 120%: $60.00)", 1, true) ~= nil, "Shift panel shows Est. Bills & Buffer")
+assertTrue(string.find(profitText1, "Est. Laba Kotor Stok:", 1, true) ~= nil, "Shift panel shows Gross Profit")
+
+envS.uiState.controls.AutoBuyLowStockToggle:Set(false)
+Workspace:SetAttribute("Day", 2)
+envS.stepTasks(1)
+local profitText2 = envS.uiState.controls["Proyeksi Profit & Bills (1 Shift)"].Content
+assertTrue(string.find(profitText2, "Hari ke-2", 1, true) ~= nil, "Shift panel auto-resets on Day 2")
+assertTrue(string.find(profitText2, "Order Shift: 0x ($0.00)", 1, true) ~= nil, "Shift order counters reset to 0 on Day 2")
+
+envS.uiState.controls["Delete GUI (Full Cleanup)"].Callback()
+envS.stepTasks(2)
+assertEq(#envS.spawned, 0, "envS background loops exited cleanly")
 
 os.clock = origClock
 print("ALL_TESTS_PASSED")

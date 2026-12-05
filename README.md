@@ -1,6 +1,6 @@
 # Zach's Service Station — Auto Farm, QoL & Utility
 
-Script Lua/Luau berbasis **Rayfield UI** untuk game Roblox *Zach's Service Station*. Seluruh logika otomatisasi terintegrasi langsung dengan 6 modul internal game asli (`ProductHandler`, `FuelHandler`, `JanitorHandler`, `DeliveryAndHandling`, `CrankController`, dan `Paycheck` / `TimePayout`), sehingga bekerja presisi sesuai state server, aman dari deteksi anti-cheat honeypot maupun `ExploitFlags`, serta mendukung pengecekan sintaks Lua 5.4 + suite unit test mock offline (`verify_zach.lua`).
+Script Lua/Luau berbasis **Rayfield UI** untuk game Roblox *Zach's Service Station*. Seluruh logika otomatisasi terintegrasi langsung dengan 7 modul internal game asli (`ProductHandler`, `FuelHandler`, `JanitorHandler`, `DeliveryAndHandling`, `CrankController`, `Paycheck` / `TimePayout`, dan `ShopZone` / `StatHolder`), sehingga bekerja presisi sesuai state server, aman dari deteksi anti-cheat honeypot maupun `ExploitFlags`, serta mendukung pengecekan sintaks Lua 5.4 + suite unit test mock offline (`verify_zach.lua`).
 
 ---
 
@@ -17,12 +17,12 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/RizxxDev/zach-service
 
 ---
 
-## Daftar Fitur & Kontrol UI (4 Tab)
+## Daftar Fitur & Kontrol UI (5 Tab)
 
 ### 1. Tab `Checkout`
 | Kontrol | Flag | Default | Fungsi |
 |---|---|---|---|
-| **Status & Statistik** | — | `Standby` | Menampilkan status live serta counter `Checkout`, `Pump`, `Clean`, `Restock`, `Crank`, `Thief`, `Paycheck`, dan `Total`. |
+| **Status & Statistik** | — | `Standby` | Menampilkan status live serta counter `Checkout`, `Pump`, `Clean`, `Restock`, `Crank`, `Thief`, `Paycheck`, `Orders`, dan `Total`. |
 | **Reset Counter** | — | — | Mereset semua angka statistik di UI ke `0`. |
 | **Auto Cashier (Teleport + Auto Scan + Auto Exit)** | `AutoCashierToggle` | `false` | Menunggu customer valid di kasir (`CollectionService` tag `"Checkout"`), teleport ke `Root.WorkPosition`, memicu `StartScanning`, auto-hit minigame tepat di hit window, dan otomatis `StopScanning` setelah kasir kosong. |
 | **Idle Exit Delay** | `CheckoutIdleExitSlider` | `1.5 sec` (`0.5–5`) | Lama jeda menunggu setelah server mengirim event resmi `"Idle"` sebelum memanggil `StopScanning` (mencegah keluar-masuk saat customer berikutnya menaruh barang). |
@@ -42,7 +42,29 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/RizxxDev/zach-service
 | **Auto Start Crank (Saat Listrik Rendah)** | `AutoStartCrankToggle` | `false` | Menuju generator (prioritas `FuelStorage_Cranker_Upgraded`) saat rasio listrik di bawah threshold dan `Stamina >= 25`. |
 | **Crank Power Threshold** | `CrankThresholdSlider` | `80%` (`10–95%`) | Persentase listrik minimal sebelum `Auto Start Crank` aktif. |
 
-### 3. Tab `Player & ESP`
+### 3. Tab `Shop & Stock`
+Menjalankan **Auto Buy Stock, Diskon, Budgeting & Proyeksi Profit 1 Shift** secara **pasif di background** (tanpa memutus sesi Kasir, Restock, Crank, atau tugas stasiun).
+
+| Seksi / Kontrol | Flag | Default | Fungsi |
+|---|---|---|---|
+| **Proyeksi Profit & Bills (1 Shift)** | — | Live | Menampilkan Hari & Jam in-game, status kas (`AMAN` / `TIPIS` / `DEFISIT BILLS`), Saldo Station & Wallet, `Est. Bills` + buffer, Kas Bebas, Limit Siklus, Order Shift (`Total Belanja` → `Est. Omzet` & `Est. Laba Kotor` + `% ROI`), serta `Kas Pasca-Bills` & `Proyeksi Net Shift` (auto-reset saat berganti hari). |
+| **Status Auto Buy Stock** | — | — | Ringkasan order terakhir atau status skip/backoff (`4s` sukses / `8s` gagal). |
+| **Cek & Beli Stock Sekarang** / **Reset Proyeksi Shift** | — | Button | Pemicu evaluasi order langsung 1x atau reset kalkulasi proyeksi shift manual. |
+| **Auto Buy Low Stock (Gudang Menipis)** | `AutoBuyLowStockToggle` | `false` | Membeli produk `Unlocked` sesuai filter saat `(StoredQuantity + IncomingStock) <= Trigger Low Stock`. |
+| **Trigger Low Stock** | `AutoBuyLowStockPctSlider` | `25%` (`0–80%`) | Ambang stok efektif pemicu beli otomatis. |
+| **Target Isi Low Stock (Toko/Garage)** | `AutoBuyTargetFillLowSlider` | `50%` (`20–100%`) | Target isi **secukupnya** untuk `General` & `Garage` agar kas tidak terkuras penuh (**khusus `Fuel` selalu mengisi 100% full stock**). |
+| **Auto Buy Diskon (Otomatis)** | `AutoBuyDiscountToggle` | `false` | Membeli item `Discount >= Minimal Diskon %` (anti-markup `Discount < 0`: dilewati selama stok > `0`). |
+| **Minimal Diskon %** | `AutoBuyMinDiscountSlider` | `15%` (`5–60%`) | Potongan harga minimal dari toko pemasok untuk memicu order diskon. |
+| **Target Isi Diskon (Toko/Garage)** | `AutoBuyTargetFillDiscountSlider` | `60%` (`20–100%`) | Target isi barang diskon untuk `General` & `Garage` (`Fuel` tetap 100%). |
+| **Filter Kategori Produk** | `AutoBuyCatGeneralToggle` (`true`), `AutoBuyCatFuelToggle` (`true`), `AutoBuyCatGarageToggle` (`false`) | `General` & `Fuel` ON | Mengaktifkan kategori yang dikelola (`Electricity` `Hidden` otomatis dilewati). |
+| **Max Belanja per Siklus (% Kas Bebas)** | `AutoBuyMaxCyclePctSlider` | `60%` (`10–100%`) | Plafon maksimal belanja sekali order dari `Kas Bebas = min(SpendLimit, Saldo - BillsReserve - ReserveMoney)`. |
+| **Alokasi Budget per Pos** | `AutoBuyBudgetGeneralSlider` (`40%`), `AutoBuyBudgetFuelSlider` (`35%`), `AutoBuyBudgetDiscountSlider` (`15%`), `AutoBuyBudgetGarageSlider` (`10%`) | `40/35/15/10%` | Membagi limit siklus antar pos (otomatis dinormalisasi jika pos tidak aktif). **Pos Diskon ketat `<= capDiscount`**, sedangkan sisa pos non-diskon (misal `Fuel` penuh) bisa di-rollover ke pos `Fuel`/`General`/`Garage` lain yang butuh. |
+| **Sumber Dana Pembelian** | `AutoBuyPaymentDropdown` | `Station Only` | Pilih `Station Only`, `Auto (Station -> Wallet)`, atau `Wallet Only`. |
+| **Quick Delivery** | `AutoBuyQuickDeliveryToggle` | `false` | Pengiriman cepat dengan tambahan biaya ekspres. |
+| **Buffer Cadangan Est. Bills** | `AutoBuyBillsBufferSlider` | `120%` (`100–200%`) | Menyisihkan cadangan `EstBills * Buffer%` sepanjang shift (tidak menunggu jam 21:00). |
+| **Reserve Money (Batas Kas Aman)** | `AutoBuyReserveSlider` | `$50` (`$0–$1000`) | Saldo minimal tambahan yang tidak boleh terpakai untuk belanja stok. |
+
+### 4. Tab `Player & ESP`
 | Kontrol | Flag | Default | Fungsi |
 |---|---|---|---|
 | **WalkSpeed** | `SpeedSlider` | `16` (`16–200`) | Mengatur kecepatan jalan karakter (otomatis diterapkan ulang saat respawn). |
@@ -54,7 +76,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/RizxxDev/zach-service
 | **Aktifkan ESP Highlight** | `EspMasterToggle` | `false` | Master toggle untuk Visual ESP (dibatasi maksimal **25 Highlight** terdekat). |
 | **Filter ESP Kategori** | `EspCheckoutToggle`, `EspPumpToggle`, `EspCleanToggle`, `EspRestockToggle` | Semua `true` | Hijau (`Checkout`), Oranye (`Pump`), Merah (`Clean`/`TrashBin`/`Dumpster`/`Windshield`/`Thief`), Biru (`Restock` Rak & Box). |
 
-### 4. Tab `Settings & Debug`
+### 5. Tab `Settings & Debug`
 - **Keybind `F` (`AutoCashierKeybind`)**: Toggle cepat **Auto Cashier**.
 - **Keybind `G` (`PauseAllKeybind`)**: Pause / Resume seluruh loop Auto Farm (jika sedang auto-scan kasir, langsung kirim `StopScanning`).
 - **Scan Semua ProximityPrompt Aktif**: Memindai seluruh prompt di `Workspace`, mengklasifikasikan kategori + jarak + path lengkap, mencetak detail ke Console `F9`, dan menyalin ke clipboard bila `setclipboard` tersedia.
@@ -85,7 +107,7 @@ Saat karakter tidak dalam kondisi pause, transisi stasiun (`StaticTransitioning`
 | `zach_service_station.lua` | Script utama (Rayfield UI + seluruh integrasi handler game). |
 | `README.md` | Panduan penggunaan, daftar kontrol UI, dan urutan prioritas scheduler. |
 | `TECHNICAL_HANDOFF.md` | Dokumen spesifikasi teknis lengkap untuk melanjutkan pengembangan di conversation atau AI lain. |
-| `verify_zach.lua` | Suite 16 unit test offline berbasis mock Roblox + audit statis simbol legacy. |
+| `verify_zach.lua` | Suite 17 unit test offline berbasis mock Roblox + audit statis simbol legacy. |
 
 Jalankan perintah berikut secara lokal (memerlukan Lua 5.4):
 

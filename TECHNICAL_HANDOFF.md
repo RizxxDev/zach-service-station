@@ -6,14 +6,15 @@ Dokumen ini berisi seluruh konteks arsitektur, peta baris kode, kontrak internal
 
 ## 1. Ringkasan Proyek & Status Terkini
 
-- **File Target Utama**: `zach_service_station.lua` (**3,304 baris**, single-file Roblox Luau script yang tetap 100% valid di **Lua 5.4.8**).
-- **UI Framework**: Rayfield (`https://sirius.menu/rayfield`), 4 tab, `ConfigurationSaving` ke `ZachServiceStation/MainConfig`.
-- **Unit Test Harness**: `verify_zach.lua` (**16 test end-to-end** dengan mock Roblox API + deterministic mock `os.clock` + static legacy symbol audit).
+- **File Target Utama**: `zach_service_station.lua` (**4,480 baris**, single-file Roblox Luau script yang tetap 100% valid di **Lua 5.4.8**, patuh limit 200 `local` per chunk via `ShopConfig`/`ShopState`/`ShopController` inside `do ... end`).
+- **UI Framework**: Rayfield (`https://sirius.menu/rayfield`), 5 tab (`Checkout`, `Station Auto`, `Shop & Stock`, `Player & ESP`, `Settings & Debug`), `ConfigurationSaving` ke `ZachServiceStation/MainConfig`.
+- **Unit Test Harness**: `verify_zach.lua` (**17 test end-to-end** dengan mock Roblox API + deterministic mock `os.clock` + static legacy symbol audit).
 - **Status Fitur Aktif**:
   - **Auto Cashier Anti-Cancel**: Deteksi customer valid (`Register.Items` non-`Abandoned` + `CustomerId` valid & non-`Stealing` di `Workspace.Misc.Customers`), single-toggle (`AutoCashier`), auto-hit `MinigameRemote`, tracking `CheckoutVisual`, dan hanya keluar setelah event resmi `"Idle"` server + `Idle Exit Delay` (`0.5s–5s`, default `1.5s`).
   - **Auto Restock Rak + Auto Minigame (1 Toggle + Gamepass Detection)**: Menggunakan 1 toggle (`AutoRestockToggle`); membaca `Session.Bypass` dari `DeliveryAndHandling.Minigame.MinigameRemote` secara otomatis (`Bypass == true` = punya gamepass → auto-QTE mati; `Bypass == false` = tanpa gamepass → auto-hit multi-item konveyor di `Heartbeat` + patuh `InputRecovery`, serta otomatis `"Stop"` jika Urgent BloxBull, Toggle OFF, Pause `G`, atau `Delete GUI`).
   - **Urgent Auto Drink BloxBull (Priority 0)**: Saat `Stamina <= BloxBullMinStamina` & stok vendor tersedia & non-`TutorialMode`, langsung memutus sesi `Checkout` (`StopScanning`), `Crank` (`Stop`), maupun `Restock` (`Stop` termasuk lewat `Heartbeat` saat `PlaceAtShelf` menahan thread), langsung membuang `CarryingTrash` ke `Dumpster`, lalu minum `BuyBloxBull` mendahului semua tugas lain.
   - **Auto Claim Paycheck (Passive Background)**: Terintegrasi ke `ReplicatedStorage.TimePayout.Event` & `ReplicatedStorage.Paycheck.Event` (`ClaimType == "Playtime"`, skip `"Daily Wage"`, hormati `TimePayout_Eligible`, auto-`Sync` saat `Ready` tanpa token, dan backoff `5s` saat gagal) — berjalan pasif sebelum `isPlayerBusy` tanpa memotong Checkout/Crank.
+  - **Budget-Aware Auto Buy Stock, Diskon, Bills Protection & Shift Profit Estimator (Tab 3 `Shop & Stock`)**: Berjalan pasif di background via `ReplicatedStorage.Remotes.ShopFunc:InvokeServer("SendOrder", { cart, quickDelivery, useWallet })` + `ReplicatedStorage.Assets.Products` + `StatHolder` (`pcall(require)` dengan 57-produk fallback `SHOP_FALLBACK_CATALOG`). Mendukung target isi secukupnya (`50%` Low Stock, `60%` Diskon, `Fuel` `100%`), alokasi 4 pos budget (`40/35/15/10%` dengan normalisasi dinamis, **Strict Cap** pos Diskon, & selective rollover non-diskon), tie-breaker **ROI Margin**, proteksi **Est. Bills** sepanjang hari (`120%` buffer + `Reserve Money`), deduplikasi `IncomingStock`, anti-markup (`Discount < 0`), fallback `Auto (Station -> Wallet)`, `TutorialMode` guard, dan kalkulator **Proyeksi Profit & Bills (1 Shift)** dengan auto-reset ganti hari (`Day`).
   - **FuelHandler**, **JanitorHandler**, **DeliveryAndHandling (2-Tahap)**, **CrankController (`Protocol = 4`)**, **AutoStopThief**, **ESP Highlight (maks. 25)**, **Instant ProximityPrompt**, **Anti-AFK**, **Debug Prompt Scanner**, dan **Full Cleanup**.
 - **Sistem Legacy yang Sudah Dihapus Permanen** *(JANGAN dihidupkan kembali)*:
   - Legacy `Workspace:FindFirstChild("Checkouts")` item-by-item prompt scanner (`getRegisterClosestTo`, `getItemsFromRegister`, `getEnabledPromptsInItem`, `hasEnabledPromptsInItems`, `findRegisterWithItems`, `isPromptWithinRange`, `executeCheckoutItems`, `isDescendantOfCheckouts`).
@@ -75,20 +76,21 @@ flowchart TD
 |---|---|---|
 | `L1–L18` | Header & Services | `Players`, `Workspace`, `VirtualUser`, `CollectionService`, `ReplicatedStorage`, `ProximityPromptService`, `RunService`, `LocalPlayer` |
 | `L19–L65` | Constants & Config | `CONFIG_FOLDER`, `MAX_HIGHLIGHTS`, `ESP_COLORS`, `BUSY_TASK_LOCKS`, `EXACT_PROMPT_CATEGORY`, `STATION_CATEGORY_ORDER`, `STATION_KEYWORDS` |
-| `L66–L179` | State, Lifecycle & Connection Tracker | Toggle flags (`AutoCashier`, `AutoRestock`, `AutoClaimPaycheck`, dll.), `Crank*`, `Restock*`, `Checkout*`, `TimePayout*`/`Paycheck*` state, `Stats` (+ `Paycheck`), forward refs (`hasUrgentBloxBull`), `trackConnection` |
-| `L180–L260` | Character & State Guards | `getCharacterParts`, `getCharacterRootPart`, `isStationTransitioning`, `isPlayerBusy` (+ `"Restocking"`), `isCarryingTrash`, `getCarryingBox`, `getWorkCFrame` |
-| `L261–L465` | Prompt Cache & Classification | `isInsidePlayerCharacter`, `getPromptWorldPosition`, `getPromptAdornee`, `classifyPrompt`, `registerPrompt`, `unregisterPrompt`, `applyInstantPrompts`, `restoreAllPrompts`, `safeFirePrompt`, `getTaggedSafe` |
-| `L466–L527` | UI & Movement Helpers | `getTotalActions`, `updateStatusUI`, `teleportIfAllowed`, `isWithinDistance` |
-| `L528–L825` | FuelHandler Integration | `hasEnoughFuelForCar`, `findFinishFuelTarget`, `findRefuelTarget`, `findRepairPumpTarget`, `findCleaningKitPrompt`, `findWindshieldTarget`, `runPumpStep`, `runRepairPumpStep`, `runWindshieldStep` |
-| `L826–L1089` | JanitorHandler Integration | `isToiletInUse`, `findDumpsterTarget`, `findTrashBinTarget`, `getDynamicMinDirt`, `isCleanPromptValid`, `getCleanWorkCFrame`, `findCleanTarget`, `runDisposeTrashStep`, `runJanitorStep` |
-| `L1090–L1435` | DeliveryAndHandling & Minigame | `getBoxFunc`, `findBoxForProduct`, `findShelfSurfaceNeedingStock`, `onRestockMinigameEvent`, `ensureRestockMinigameRemoteBound`, `stopRestockSession`, `stepAutoRestockMinigame`, `runRestockStep` |
-| `L1436–L1696` | CrankController Integration | `isValidCrankCycle`, `onCrankClientEvent`, `ensureCrankRemoteBound`, `stepAutoCrankMinigame`, `stopCrankSession`, `needsElectricityCrank`, `isCrankGeneratorPrompt`, `findCrankGeneratorTarget`, `runAutoStartCrankStep` |
-| `L1697–L2110` | ProductHandler Integration | `getMainRemote`, `onCheckoutMinigameEvent`, `ensureCheckoutMinigameRemoteBound`, `stepAutoCheckoutMinigame`, `stopCheckoutSession`, `isValidWaitingItem`, `countPendingRegisterItems`, `isRealRegisterAvailable`, `findRealCheckoutTarget`, `findStealingCustomer`, `runStopThiefStep`, `needsBloxBull`, `findBloxBullVendor`, `hasUrgentBloxBull`, `runBloxBullStep` |
-| `L2111–L2249` | Paycheck / TimePayout Integration | `enqueuePaycheckToken`, `removePendingPaycheckToken`, `onPaycheckReceiptEvent`, `onTimePayoutEvent`, `ensurePaycheckRemotesBound`, `stepAutoClaimPaycheck` |
-| `L2250–L2464` | ESP / Highlight Manager | `clearHighlights`, `refreshHighlights` (kandidat dari tag asli + `TrackedPrompts`, sort jarak, cap `<= 25`) |
-| `L2465–L2707` | Checkout Entry & Main Loops | `runCheckoutStep`, `task.spawn` Scheduler Loop (`L2512–L2697`, pasif Paycheck claim + BloxBull preemption), `task.spawn` ESP Refresh Loop (`L2699–L2706`) |
-| `L2708–L2920` | Events, Debug Scanner & Cleanup | `CharacterAdded`, `LocalPlayer.Idled`, `runDebugPromptScan`, `fullCleanup` |
-| `L2921–L3304` | Rayfield UI (4 Tabs) | `Tab 1 Checkout` (`L2936`), `Tab 2 Station Auto` (`L2986`), `Tab 3 Player & ESP` (`L3101`), `Tab 4 Settings & Debug` (`L3236`), `LoadConfiguration` (`L3303`) |
+| `L66–L206` | State, Lifecycle & Connection Tracker | Toggle flags (`AutoCashier`, `AutoRestock`, `AutoClaimPaycheck`, dll.), `ShopConfig`, `ShopState`, `ShopController`, `Crank*`, `Restock*`, `Checkout*`, `TimePayout*`/`Paycheck*` state, `Stats` (+ `Paycheck`, `Orders`), forward refs (`hasUrgentBloxBull`), `trackConnection` |
+| `L207–L285` | Character & State Guards | `getCharacterParts`, `getCharacterRootPart`, `isStationTransitioning`, `isPlayerBusy` (+ `"Restocking"`), `isCarryingTrash`, `getCarryingBox`, `getWorkCFrame` |
+| `L286–L515` | Prompt Cache & Classification | `isInsidePlayerCharacter`, `getPromptWorldPosition`, `getPromptAdornee`, `classifyPrompt`, `registerPrompt`, `unregisterPrompt`, `applyInstantPrompts`, `restoreAllPrompts`, `safeFirePrompt`, `getTaggedSafe` |
+| `L485–L555` | UI & Movement Helpers | `getTotalActions`, `updateStatusUI`, `teleportIfAllowed`, `isWithinDistance` |
+| `L556–L855` | FuelHandler Integration | `hasEnoughFuelForCar`, `findFinishFuelTarget`, `findRefuelTarget`, `findRepairPumpTarget`, `findCleaningKitPrompt`, `findWindshieldTarget`, `runPumpStep`, `runRepairPumpStep`, `runWindshieldStep` |
+| `L856–L1118` | JanitorHandler Integration | `isToiletInUse`, `findDumpsterTarget`, `findTrashBinTarget`, `getDynamicMinDirt`, `isCleanPromptValid`, `getCleanWorkCFrame`, `findCleanTarget`, `runDisposeTrashStep`, `runJanitorStep` |
+| `L1119–L1464` | DeliveryAndHandling & Minigame | `getBoxFunc`, `findBoxForProduct`, `findShelfSurfaceNeedingStock`, `onRestockMinigameEvent`, `ensureRestockMinigameRemoteBound`, `stopRestockSession`, `stepAutoRestockMinigame`, `runRestockStep` |
+| `L1465–L1725` | CrankController Integration | `isValidCrankCycle`, `onCrankClientEvent`, `ensureCrankRemoteBound`, `stepAutoCrankMinigame`, `stopCrankSession`, `needsElectricityCrank`, `isCrankGeneratorPrompt`, `findCrankGeneratorTarget`, `runAutoStartCrankStep` |
+| `L1726–L2139` | ProductHandler Integration | `getMainRemote`, `onCheckoutMinigameEvent`, `ensureCheckoutMinigameRemoteBound`, `stepAutoCheckoutMinigame`, `stopCheckoutSession`, `isValidWaitingItem`, `countPendingRegisterItems`, `isRealRegisterAvailable`, `findRealCheckoutTarget`, `findStealingCustomer`, `runStopThiefStep`, `needsBloxBull`, `findBloxBullVendor`, `hasUrgentBloxBull`, `runBloxBullStep` |
+| `L2140–L2293` | Paycheck / TimePayout Integration | `enqueuePaycheckToken`, `removePendingPaycheckToken`, `onPaycheckReceiptEvent`, `onTimePayoutEvent`, `ensurePaycheckRemotesBound`, `stepAutoClaimPaycheck` |
+| `L2294–L3160` | Auto Buy Stock, Budgeting & Shift Profit (`do..end`) | `SHOP_FALLBACK_CATALOG` (57 produk), `tryGetStatHolder`, `getStationSpendLimitSafe`, `computeFinancialSnapshot`, `syncShiftTracker`, `updateShiftProfitUI`, `buildShopOrderPlan` (2-Pass + Strict Discount Cap + Selective Rollover + ROI sort), `ShopController.stepAutoBuyStock` |
+| `L3161–L3375` | ESP / Highlight Manager | `clearHighlights`, `refreshHighlights` (kandidat dari tag asli + `TrackedPrompts`, sort jarak, cap `<= 25`) |
+| `L3376–L3641` | Checkout Entry & Main Loops | `runCheckoutStep`, `task.spawn` Scheduler Loop (pasif Paycheck + passive `ShopController.stepAutoBuyStock` + BloxBull preemption), `task.spawn` ESP Refresh Loop |
+| `L3642–L3847` | Events, Debug Scanner & Cleanup | `CharacterAdded`, `LocalPlayer.Idled`, `runDebugPromptScan`, `fullCleanup` |
+| `L3848–L4480` | Rayfield UI (5 Tabs) | `Tab 1 Checkout` (`L3864`), `Tab 2 Station Auto` (`L3915`), `Tab 3 Shop & Stock` (`L4031`, `do..end`), `Tab 4 Player & ESP` (`L4277`), `Tab 5 Settings & Debug` (`L4412`), `LoadConfiguration` (`L4478`) |
 
 ---
 
@@ -164,6 +166,11 @@ flowchart TD
 - **`LocalPlayer` Attributes**: `TimePayout_Ready` (`boolean`), `TimePayout_Token` (`string`), `TimePayout_Eligible` (`boolean`, bila `false` perlu join group Roblox), `TimePayout_Amount`, `TimePayout_Rate`, `TimePayout_NextAt`.
 - **Aturan Client**: Gunakan claim timeout `10s`, cooldown antar claim sukses `0.35s`, `Sync` throttle `2.5s` (saat `Ready` tetapi token kosong), dan backoff `5s` saat `ClaimResult` `Ok == false`.
 
+### G. `ShopZone` & `StatHolder` (Auto Buy Stock, Budgeting & Shift Profit)
+- **Remote**: `ReplicatedStorage.Remotes.ShopFunc:InvokeServer("SendOrder", { cartTable, quickDeliveryBool, useWalletBoolOrNil })` (`cartTable` berisi `[productName] = integerQty`; argumen ke-3 `true` = `Wallet`, `nil` = `Station`).
+- **Produk Gudang (`ReplicatedStorage.Assets.Products`)**: tiap child punya attributes `Unlocked` (`boolean`), `Category` (`"General" | "Fuel" | "Garage"`), `StorageCapacity`, `StoredQuantity`, `IncomingStock` (stok sedang dikirim — wajib dikurangkan agar anti double-order), `Discount` (`> 0` diskon, `< 0` markup), `Sale`. `Electricity` bertanda `Hidden = true` wajib di-skip.
+- **Kas & Izin Station (`StatHolder`)**: `Workspace.Dynamic.Station` (`Money`, `EstBills`), `LocalPlayer` (`Money`, `Contributions`, `Permission_PuchaseStock` [typo asli game], `Permission_CommissionBypass`, `Permission_ManagerAuthority`), `Workspace` (`Day`, `GameClockTime`, `Gamemode`, `TutorialMode`). Catatan kompatibilitas Lua 5.4: gunakan helper `clampNumber` (hindari `math.clamp`) dan batasi jumlah `local` level top-chunk di bawah `200` dengan membungkus sub-modul internal dalam blok `do ... end`.
+
 ---
 
 ## 5. Aturan Keras, Anti-Cheat & Pitfalls
@@ -194,14 +201,15 @@ lua verify_zach.lua
 `verify_zach.lua` menggunakan:
 - **Static Legacy Audit**: Memastikan simbol-simbol legacy (`PosKasir1`, `PosKasir2`, `positions.json`, `ScanAllRegisters`, `ScanDelay`, `getRegisterClosestTo`, `executeCheckoutItems`, `AutoCheckoutMinigameToggle`, `hasPendingStationWork`, `HttpService`, dll.) tidak muncul kembali.
 - **Deterministic Mock `os.clock`**: Memungkinkan pengujian delay/cooldown/debounce (`Idle Exit Delay` 1.5s, `CheckoutStartCooldown` 1s, `BloxBullCooldown` 8s, `0.6s` stop debounce) secara instan tanpa `sleep`.
-- **16 Suite Unit Test (`TEST 1` – `TEST 16`)**:
-  - `TEST 1–3`: UI tabs & config, Wait-for-Customer guard (kosong/`Abandoned`/orphan `CustomerId`/`Stealing`), single-toggle Teleport + `StartScanning` + Minigame `Attempt`.
+- **17 Suite Unit Test (`TEST 1` – `TEST 17`)**:
+  - `TEST 1–3`: UI tabs (`5` tabs) & config, Wait-for-Customer guard (kosong/`Abandoned`/orphan `CustomerId`/`Stealing`), single-toggle Teleport + `StartScanning` + Minigame `Attempt`.
   - `TEST 4–5`: Anti-cancel mid-scan (`CheckoutVisual` `Preparing`/`Pickup`/`Scan`, `Bypass`, gap `Result → Idle` dengan `Register.Items = 0` sementara `AutoPump` + `StopThief` + `Checkout_2` aktif), full `1.5s` delay + pembatalan countdown bila item baru masuk.
   - `TEST 6–7`: Safe exit Toggle OFF / Pause `G`, proteksi sesi manual, dan `AutoTeleport = false` terhadap jarak kasir.
   - `TEST 8–13`: Instant ProximityPrompt + restore, Guards (`TaskLock`/`Anchored`/`ProximityPromptService`), FuelHandler, JanitorHandler + Delivery 2-Step Restock, CrankGenerator (`Protocol = 4`) + `AutoStopThief` + `AutoBuyBloxBull`, ESP `<= 25` Highlight, Keybinds `F`/`G`, Anti-AFK, Debug Scanner, Full Cleanup (`#spawned == 0`, semua signal `0`).
   - `TEST 14`: Urgent BloxBull Preemption — memutus Checkout di tengah `"Scan"`, memutus Crank aktif, menghormati stok vendor `0`, serta membuang 1 kantong sampah langsung ke `Dumpster` sebelum minum `BuyBloxBull`.
   - `TEST 15`: Auto Claim Paycheck — guard `TimePayout_Eligible == false`, auto-`Sync` saat `Ready` tanpa token, passive `Claim` saat Checkout aktif tanpa memutus Checkout, stacked Playtime receipts (abaikan `"Daily Wage"` & non-Playtime), backoff `5s` saat `ClaimResult` gagal, serta disconnect semua remote saat `Delete GUI`.
   - `TEST 16`: Auto Restock Minigame — 1 toggle (`AutoRestockToggle`), `Bypass == true` (punya gamepass) tidak mengirim `Attempt`, `Bypass == false` menembak multi-item konveyor tepat di window sambil patuh `InputRecovery`, Urgent BloxBull memicu `"Stop"` lewat `Heartbeat`, proteksi sesi manual saat toggle OFF, dan disconnect bersih pada `Delete GUI`.
+  - `TEST 17`: Budget-Aware Auto Buy Stock, Diskon, Bills & Shift Profit (`17a` target `50%` General vs `100%` Fuel + `IncomingStock` dedup + filter Hidden/Locked/Garage; `17b` Diskon `60%` + Strict Discount Budget Cap tanpa rollover ke Diskon; `17c` selective rollover pos non-diskon; `17d` proteksi `EstBills` buffer `120%` sepanjang hari + `Reserve Money`; `17e` prioritas ROI tertinggi saat budget ketat; `17f` anti-markup `Discount < 0` + fallback `Auto -> Wallet` + `TutorialMode` guard; `17g` panel Proyeksi Profit & Bills + auto-reset ganti hari `Day`).
 
 ---
 

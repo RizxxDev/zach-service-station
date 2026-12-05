@@ -87,6 +87,27 @@ local AutoBuyBloxBull = false
 local BloxBullMinStamina = 25
 local AutoClaimPaycheck = false
 
+local ShopConfig = {
+	LowStockEnabled = false,
+	LowStockPct = 25,
+	TargetFillLowPct = 50,
+	DiscountEnabled = false,
+	MinDiscountPct = 15,
+	TargetFillDiscountPct = 60,
+	CatGeneral = true,
+	CatFuel = true,
+	CatGarage = false,
+	MaxCyclePct = 60,
+	BudgetGeneralPct = 40,
+	BudgetFuelPct = 35,
+	BudgetDiscountPct = 15,
+	BudgetGaragePct = 10,
+	BillsBufferPct = 120,
+	ReserveMoney = 50,
+	PaymentMode = "Station Only",
+	QuickDelivery = false,
+}
+
 local AutoFarmPaused = false
 local PromptEnabled = false
 local AntiAfkEnabled = true
@@ -148,6 +169,26 @@ local PaycheckClaimSentAt = 0
 local PaycheckNextAttemptAt = 0
 local PaycheckLastSyncAt = 0
 
+local ShopState = {
+	ShopFuncRemote = nil,
+	CachedStatHolder = false,
+	CachedGamemodeStats = false,
+	OrderInFlight = false,
+	OrderStartedAt = 0,
+	OrderNextAttemptAt = 0,
+	LastOrderSummary = "Belum ada order otomatis.",
+	LastStatusRender = "",
+	LastShiftRender = "",
+	ShiftDay = nil,
+	ShiftStartMoney = nil,
+	ShiftOrderCount = 0,
+	ShiftOrderCost = 0,
+	ShiftProjectedRevenue = 0,
+	ShiftProjectedGrossProfit = 0,
+	StatusParagraph = nil,
+	ProfitParagraph = nil,
+}
+
 local Stats = {
 	Checkout = 0,
 	Pump = 0,
@@ -156,6 +197,7 @@ local Stats = {
 	Crank = 0,
 	Thief = 0,
 	Paycheck = 0,
+	Orders = 0,
 }
 
 local CurrentStatus = "Standby"
@@ -168,6 +210,7 @@ local StatusParagraph
 local DebugResultParagraph
 local AutoCashierToggle
 local hasUrgentBloxBull
+local ShopController = {}
 
 local function trackConnection(conn)
 	if conn then
@@ -466,7 +509,7 @@ end))
 -- UI HELPERS
 ---------------------------------------
 local function getTotalActions()
-	return Stats.Checkout + Stats.Pump + Stats.Clean + Stats.Restock + Stats.Crank + Stats.Thief + Stats.Paycheck
+	return Stats.Checkout + Stats.Pump + Stats.Clean + Stats.Restock + Stats.Crank + Stats.Thief + Stats.Paycheck + Stats.Orders
 end
 
 local function updateStatusUI(statusText)
@@ -474,7 +517,7 @@ local function updateStatusUI(statusText)
 		CurrentStatus = statusText
 	end
 	local rendered = string.format(
-		"Status: %s\nCheckout: %d | Pump: %d | Clean: %d | Restock: %d | Crank: %d | Thief: %d | Paycheck: %d (Total: %d)",
+		"Status: %s\nCheckout: %d | Pump: %d | Clean: %d | Restock: %d | Crank: %d | Thief: %d | Paycheck: %d | Orders: %d (Total: %d)",
 		CurrentStatus,
 		Stats.Checkout,
 		Stats.Pump,
@@ -483,6 +526,7 @@ local function updateStatusUI(statusText)
 		Stats.Crank,
 		Stats.Thief,
 		Stats.Paycheck,
+		Stats.Orders,
 		getTotalActions()
 	)
 	if rendered ~= LastStatusRender then
@@ -2247,6 +2291,873 @@ local function stepAutoClaimPaycheck()
 end
 
 ---------------------------------------
+-- AUTO BUY STOCK, BUDGETING & SHIFT PROFIT
+---------------------------------------
+do
+local SHOP_FALLBACK_CATALOG = {
+	Tomato = { Category = "General", BuyPrice = 0.7, SellPrice = 1.65 },
+	Potato = { Category = "General", BuyPrice = 0.77, SellPrice = 1.85 },
+	Carrots = { Category = "General", BuyPrice = 0.8, SellPrice = 1.95 },
+	Cucumber = { Category = "General", BuyPrice = 1.25, SellPrice = 3.2 },
+	["Bubble Gum"] = { Category = "General", BuyPrice = 0.65, SellPrice = 1.35 },
+	Donut = { Category = "General", BuyPrice = 0.7, SellPrice = 1.5 },
+	["Candy Bar"] = { Category = "General", BuyPrice = 0.75, SellPrice = 1.5 },
+	["Strawberry Snack"] = { Category = "General", BuyPrice = 0.8, SellPrice = 1.5 },
+	["Generic Cookies"] = { Category = "General", BuyPrice = 1.0, SellPrice = 2.0 },
+	Chips = { Category = "General", BuyPrice = 1.05, SellPrice = 2.4 },
+	["Beef Jerky"] = { Category = "General", BuyPrice = 1.65, SellPrice = 4.2 },
+	["Chocolate Bar"] = { Category = "General", BuyPrice = 1.8, SellPrice = 4.25 },
+	Muffin = { Category = "General", BuyPrice = 1.4, SellPrice = 3.25 },
+	Cake = { Category = "General", BuyPrice = 2.25, SellPrice = 5.7 },
+	Water = { Category = "General", BuyPrice = 0.7, SellPrice = 1.75 },
+	["Canned Soda"] = { Category = "General", BuyPrice = 0.9, SellPrice = 2.1 },
+	Milk = { Category = "General", BuyPrice = 1.15, SellPrice = 2.75 },
+	["Generic Soda"] = { Category = "General", BuyPrice = 1.25, SellPrice = 3.1 },
+	BloxBull = { Category = "General", BuyPrice = 2.5, SellPrice = 5.4 },
+	["Water Jug"] = { Category = "General", BuyPrice = 2.0, SellPrice = 4.5 },
+	["Blox Elixir"] = { Category = "General", BuyPrice = 2.25, SellPrice = 6.0 },
+	["Blox Elixir Jug"] = { Category = "General", BuyPrice = 2.75, SellPrice = 6.5 },
+	["Bread Bun"] = { Category = "General", BuyPrice = 0.45, SellPrice = 1.2 },
+	["Instant Noodles"] = { Category = "General", BuyPrice = 1.0, SellPrice = 2.5 },
+	Cheese = { Category = "General", BuyPrice = 1.2, SellPrice = 2.95 },
+	Hotdog = { Category = "General", BuyPrice = 1.4, SellPrice = 3.55 },
+	["Pizza Slice"] = { Category = "General", BuyPrice = 1.85, SellPrice = 4.9 },
+	Cereal = { Category = "General", BuyPrice = 1.5, SellPrice = 3.5 },
+	["Minced Meat"] = { Category = "General", BuyPrice = 2.05, SellPrice = 5.2 },
+	["Whole Bread"] = { Category = "General", BuyPrice = 1.8, SellPrice = 3.9 },
+	Eggs = { Category = "General", BuyPrice = 2.0, SellPrice = 4.5 },
+	Hamburger = { Category = "General", BuyPrice = 2.0, SellPrice = 5.0 },
+	["Instant Meal"] = { Category = "General", BuyPrice = 2.25, SellPrice = 5.8 },
+	Pizza = { Category = "General", BuyPrice = 2.5, SellPrice = 6.5 },
+	["Ice Cream Cone"] = { Category = "General", BuyPrice = 1.25, SellPrice = 3.0 },
+	["Homemade Fishfingers"] = { Category = "General", BuyPrice = 1.55, SellPrice = 4.1 },
+	["Frozen Sausages"] = { Category = "General", BuyPrice = 1.9, SellPrice = 4.85 },
+	["Frozen Veggies"] = { Category = "General", BuyPrice = 1.8, SellPrice = 4.45 },
+	["Ice Cream"] = { Category = "General", BuyPrice = 2.3, SellPrice = 6.1 },
+	["Windscreen Washer Fluid"] = { Category = "General", BuyPrice = 1.3, SellPrice = 3.15 },
+	["Washing Powder"] = { Category = "General", BuyPrice = 1.8, SellPrice = 4.4 },
+	["All Around Cleaner"] = { Category = "General", BuyPrice = 2.05, SellPrice = 4.95 },
+	["Brake Fluid"] = { Category = "General", BuyPrice = 2.45, SellPrice = 6.2 },
+	Lubricant = { Category = "General", BuyPrice = 2.2, SellPrice = 5.45 },
+	["Motor Oil"] = { Category = "General", BuyPrice = 2.75, SellPrice = 6.4 },
+	Gasoline87 = { Category = "Fuel", BuyPrice = 0.6, SellPrice = 1.2 },
+	Gasoline90 = { Category = "Fuel", BuyPrice = 0.8, SellPrice = 1.65 },
+	Gasoline94 = { Category = "Fuel", BuyPrice = 1.05, SellPrice = 2.3 },
+	DieselBasic = { Category = "Fuel", BuyPrice = 0.9, SellPrice = 1.8 },
+	DieselPlus = { Category = "Fuel", BuyPrice = 1.25, SellPrice = 2.6 },
+	Electricity = { Category = "Fuel", BuyPrice = 0.18, SellPrice = 0.75, Hidden = true },
+	["Door (Left)"] = { Category = "Garage", BuyPrice = 10.0, SellPrice = nil },
+	["Door (Right)"] = { Category = "Garage", BuyPrice = 10.0, SellPrice = nil },
+	["Mirror (Left)"] = { Category = "Garage", BuyPrice = 2.5, SellPrice = nil },
+	["Mirror (Right)"] = { Category = "Garage", BuyPrice = 2.5, SellPrice = nil },
+	Brakedisk = { Category = "Garage", BuyPrice = 2.3, SellPrice = nil },
+	Wheel = { Category = "Garage", BuyPrice = 4.0, SellPrice = nil },
+}
+
+local function isFiniteNumber(n)
+	return type(n) == "number" and n == n and math.abs(n) < math.huge
+end
+
+local function clampNumber(v, lo, hi)
+	if v < lo then
+		return lo
+	elseif v > hi then
+		return hi
+	end
+	return v
+end
+
+local function roundMoney(n)
+	if not isFiniteNumber(n) then
+		return 0
+	end
+	local v = math.floor(math.abs(n) * 100 + 0.5 + 1e-7) / 100
+	if n < 0 then
+		return -v
+	end
+	return v
+end
+
+local function formatMoney(n)
+	local v = roundMoney(n)
+	if v < 0 then
+		return string.format("-$%.2f", math.abs(v))
+	end
+	return string.format("$%.2f", v)
+end
+
+local function formatClockString(clockHours)
+	local hTotal = tonumber(clockHours) or 0
+	if not isFiniteNumber(hTotal) then
+		hTotal = 0
+	end
+	local wrapped = hTotal % 24
+	local hh = math.floor(wrapped)
+	local mm = math.floor((wrapped - hh) * 60)
+	return string.format("%02d:%02d", hh, mm)
+end
+
+local function tryGetStatHolder()
+	if ShopState.CachedStatHolder ~= false then
+		return ShopState.CachedStatHolder
+	end
+	if type(require) ~= "function" or not ReplicatedStorage then
+		ShopState.CachedStatHolder = nil
+		return nil
+	end
+	local mod = ReplicatedStorage:FindFirstChild("StatHolder")
+	if not mod then
+		ShopState.CachedStatHolder = nil
+		return nil
+	end
+	local ok, res = pcall(require, mod)
+	if ok and type(res) == "table" and type(res.Shop) == "table" then
+		ShopState.CachedStatHolder = res
+		return res
+	end
+	ShopState.CachedStatHolder = nil
+	return nil
+end
+
+local function tryGetGamemodeStats()
+	if ShopState.CachedGamemodeStats ~= false then
+		return ShopState.CachedGamemodeStats
+	end
+	if type(require) ~= "function" or not ReplicatedStorage then
+		ShopState.CachedGamemodeStats = nil
+		return nil
+	end
+	local mod = ReplicatedStorage:FindFirstChild("Gamemode_Stats")
+	if not mod then
+		ShopState.CachedGamemodeStats = nil
+		return nil
+	end
+	local ok, res = pcall(require, mod)
+	if ok and type(res) == "table" then
+		ShopState.CachedGamemodeStats = res
+		return res
+	end
+	ShopState.CachedGamemodeStats = nil
+	return nil
+end
+
+local function getShopFunc()
+	if ShopState.ShopFuncRemote and ShopState.ShopFuncRemote.Parent then
+		return ShopState.ShopFuncRemote
+	end
+	if not ReplicatedStorage then
+		return nil
+	end
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local sf = remotes and remotes:FindFirstChild("ShopFunc")
+	if sf and sf:IsA("RemoteFunction") then
+		ShopState.ShopFuncRemote = sf
+		return sf
+	end
+	return nil
+end
+
+local function getStationFolder()
+	local dynamic = Workspace:FindFirstChild("Dynamic")
+	if not dynamic then
+		return nil
+	end
+	return dynamic:FindFirstChild("Station")
+end
+
+local function getShopEntry(productName)
+	local sh = tryGetStatHolder()
+	if sh and type(sh.Shop) == "table" and sh.Shop[productName] then
+		return sh.Shop[productName]
+	end
+	return SHOP_FALLBACK_CATALOG[productName]
+end
+
+local function isProductHidden(productName, entry)
+	if productName == "Electricity" then
+		return true
+	end
+	if entry and entry.Hidden == true then
+		return true
+	end
+	return false
+end
+
+local function isCategoryEnabled(category)
+	if category == "General" then
+		return ShopConfig.CatGeneral
+	elseif category == "Fuel" then
+		return ShopConfig.CatFuel
+	elseif category == "Garage" then
+		return ShopConfig.CatGarage
+	end
+	return false
+end
+
+local function getShopUnitBuyPrice(productName, discount, entry)
+	local sh = tryGetStatHolder()
+	if sh and type(sh.GetStockUnitPrice) == "function" then
+		local ok, unitPrice = pcall(sh.GetStockUnitPrice, LocalPlayer, productName)
+		if ok and isFiniteNumber(unitPrice) and unitPrice > 0 then
+			return roundMoney(unitPrice)
+		end
+	end
+	local basePrice = 0
+	if entry then
+		basePrice = tonumber(entry.BuyPrice) or tonumber(entry.Price) or 0
+	end
+	if basePrice <= 0 then
+		return 0
+	end
+	local discFactor = 1 - clampNumber(tonumber(discount) or 0, -1, 0.95)
+	return math.max(0.01, roundMoney(basePrice * discFactor))
+end
+
+local function getShopUnitSellPrice(productName, category, entry, saleAttr)
+	if category == "Garage" then
+		return 0
+	end
+	local sh = tryGetStatHolder()
+	if sh then
+		if category == "Fuel" and type(sh.GetFuelSellPrice) == "function" then
+			local ok, p = pcall(sh.GetFuelSellPrice, productName)
+			if ok and isFiniteNumber(p) and p >= 0 then
+				return roundMoney(p)
+			end
+		elseif type(sh.GetProductSellPrice) == "function" then
+			local ok, p = pcall(sh.GetProductSellPrice, productName)
+			if ok and isFiniteNumber(p) and p >= 0 then
+				return roundMoney(p)
+			end
+		end
+	end
+	local baseSell = entry and tonumber(entry.SellPrice) or 0
+	if baseSell <= 0 then
+		return 0
+	end
+	local sale = tonumber(saleAttr) or 0
+	if not isFiniteNumber(sale) then
+		sale = 0
+	end
+	return math.max(0, roundMoney(baseSell * (1 - clampNumber(sale, -1, 1))))
+end
+
+local function getShopOrderTotal(subtotal, quickDelivery)
+	local sub = math.max(0, roundMoney(tonumber(subtotal) or 0))
+	if sub <= 0 then
+		return 0
+	end
+	local sh = tryGetStatHolder()
+	if sh and type(sh.GetStockOrderTotal) == "function" then
+		local ok, total = pcall(sh.GetStockOrderTotal, sub, quickDelivery == true)
+		if ok and isFiniteNumber(total) and total >= 0 then
+			return roundMoney(total)
+		end
+	end
+	if quickDelivery == true then
+		return roundMoney(sub * 1.25)
+	end
+	return sub
+end
+
+local function hasPurchaseStockPermission()
+	local sh = tryGetStatHolder()
+	if sh and type(sh.PlayerHasPermission) == "function" then
+		local ok, allowed = pcall(sh.PlayerHasPermission, LocalPlayer, "PuchaseStock")
+		if ok and type(allowed) == "boolean" then
+			return allowed
+		end
+	end
+	if LocalPlayer then
+		local permAttr = LocalPlayer:GetAttribute("Permission_PuchaseStock")
+		if type(permAttr) == "boolean" then
+			return permAttr
+		end
+		if LocalPlayer:GetAttribute("Permission_ManagerAuthority") == true then
+			return true
+		end
+	end
+	return true
+end
+
+local function getStationSpendLimitSafe()
+	local sh = tryGetStatHolder()
+	if sh and type(sh.GetStationSpendLimit) == "function" then
+		local ok, limit = pcall(sh.GetStationSpendLimit, LocalPlayer)
+		if ok and isFiniteNumber(limit) and limit >= 0 then
+			return roundMoney(limit)
+		end
+	end
+	local station = getStationFolder()
+	local stationMoney = 0
+	if station then
+		local rawMoney = tonumber(station:GetAttribute("Money"))
+		if isFiniteNumber(rawMoney) and rawMoney > 0 then
+			stationMoney = rawMoney
+		end
+	end
+	local clockTime = tonumber(Workspace:GetAttribute("GameClockTime")) or 0
+	if not isFiniteNumber(clockTime) then
+		clockTime = 0
+	end
+	local nightReserve = 0
+	if station and (clockTime % 24) >= 21 then
+		local rawBills = tonumber(station:GetAttribute("EstBills"))
+		if isFiniteNumber(rawBills) and rawBills > 0 then
+			nightReserve = rawBills
+		end
+	end
+	local availableFunds = math.max(0, stationMoney - nightReserve)
+	local bypass = false
+	if LocalPlayer then
+		if LocalPlayer:GetAttribute("Permission_CommissionBypass") == true or LocalPlayer:GetAttribute("Permission_ManagerAuthority") == true then
+			bypass = true
+		end
+	end
+	if bypass then
+		return roundMoney(availableFunds)
+	end
+	local contrib = LocalPlayer and LocalPlayer:GetAttribute("Contributions")
+	if contrib == nil then
+		return roundMoney(availableFunds)
+	end
+	local contribNum = tonumber(contrib)
+	if not isFiniteNumber(contribNum) or contribNum < 0 then
+		contribNum = 0
+	end
+	return roundMoney(math.min(contribNum, availableFunds))
+end
+
+local function canUseWalletForStock()
+	local gm = tryGetGamemodeStats()
+	if gm then
+		local modeName = Workspace:GetAttribute("Gamemode")
+		local modeCfg = (type(modeName) == "string" and gm[modeName]) or gm.Normal
+		if type(modeCfg) == "table" and modeCfg.CanSpendWalletMoney ~= nil then
+			return modeCfg.CanSpendWalletMoney == true
+		end
+	end
+	return true
+end
+
+local function syncShiftTracker(stationMoney)
+	local rawDay = tonumber(Workspace:GetAttribute("Day")) or tonumber(Workspace:GetAttribute("GameDay")) or 1
+	if not isFiniteNumber(rawDay) or rawDay < 0 then
+		rawDay = 1
+	end
+	local currentDay = math.floor(rawDay)
+	if ShopState.ShiftDay == nil or currentDay ~= ShopState.ShiftDay then
+		ShopState.ShiftDay = currentDay
+		ShopState.ShiftStartMoney = roundMoney(stationMoney)
+		ShopState.ShiftOrderCount = 0
+		ShopState.ShiftOrderCost = 0
+		ShopState.ShiftProjectedRevenue = 0
+		ShopState.ShiftProjectedGrossProfit = 0
+		ShopState.LastShiftRender = ""
+	end
+	if ShopState.ShiftStartMoney == nil then
+		ShopState.ShiftStartMoney = roundMoney(stationMoney)
+	end
+end
+
+local function computeFinancialSnapshot()
+	local station = getStationFolder()
+	local stationMoney = 0
+	local estBills = 0
+	if station then
+		local m = tonumber(station:GetAttribute("Money"))
+		if isFiniteNumber(m) and m > 0 then
+			stationMoney = roundMoney(m)
+		end
+		local b = tonumber(station:GetAttribute("EstBills"))
+		if isFiniteNumber(b) and b > 0 then
+			estBills = roundMoney(b)
+		end
+	end
+
+	syncShiftTracker(stationMoney)
+
+	local billsReserve = roundMoney(estBills * (ShopConfig.BillsBufferPct / 100))
+	local gameSpendLimit = getStationSpendLimitSafe()
+	local stationAfterReserve = math.max(0, stationMoney - billsReserve - ShopConfig.ReserveMoney)
+	local disposableStation = roundMoney(math.min(gameSpendLimit, stationAfterReserve))
+	local cycleStation = roundMoney(disposableStation * (ShopConfig.MaxCyclePct / 100))
+
+	local walletMoney = 0
+	if LocalPlayer then
+		local wm = tonumber(LocalPlayer:GetAttribute("Money"))
+		if isFiniteNumber(wm) and wm > 0 then
+			walletMoney = roundMoney(wm)
+		end
+	end
+	local disposableWallet = roundMoney(math.max(0, walletMoney - ShopConfig.ReserveMoney))
+	local cycleWallet = roundMoney(disposableWallet * (ShopConfig.MaxCyclePct / 100))
+
+	local clockTime = tonumber(Workspace:GetAttribute("GameClockTime")) or 0
+	if not isFiniteNumber(clockTime) then
+		clockTime = 0
+	end
+
+	local statusKas = "AMAN"
+	if stationMoney < billsReserve then
+		statusKas = "DEFISIT BILLS"
+	elseif disposableStation < 10 then
+		statusKas = "TIPIS"
+	end
+
+	return {
+		day = ShopState.ShiftDay or 1,
+		clockTime = clockTime,
+		stationMoney = stationMoney,
+		estBills = estBills,
+		billsReserve = billsReserve,
+		gameSpendLimit = gameSpendLimit,
+		disposableStation = disposableStation,
+		cycleStation = cycleStation,
+		walletMoney = walletMoney,
+		disposableWallet = disposableWallet,
+		cycleWallet = cycleWallet,
+		statusKas = statusKas,
+	}
+end
+
+local function updateShopStatusUI(text)
+	if text then
+		ShopState.LastOrderSummary = text
+	end
+	if ShopState.LastOrderSummary ~= ShopState.LastStatusRender then
+		ShopState.LastStatusRender = ShopState.LastOrderSummary
+		if ShopState.StatusParagraph and ShopState.StatusParagraph.Set then
+			pcall(function()
+				ShopState.StatusParagraph:Set({
+					Title = "Status Auto Buy Stock",
+					Content = ShopState.LastOrderSummary,
+				})
+			end)
+		end
+	end
+end
+
+local function updateShiftProfitUI(force)
+	local snap = computeFinancialSnapshot()
+	local startMoney = ShopState.ShiftStartMoney or snap.stationMoney
+	local netKasChange = roundMoney(snap.stationMoney - startMoney)
+	local kasPascaBills = roundMoney(snap.stationMoney - snap.estBills)
+	local estNetShift = roundMoney(netKasChange + ShopState.ShiftProjectedRevenue - snap.estBills)
+	local roiPct = 0
+	if ShopState.ShiftOrderCost > 0 then
+		roiPct = math.floor(((ShopState.ShiftProjectedGrossProfit / ShopState.ShiftOrderCost) * 100) + 0.5)
+	end
+
+	local rendered = string.format(
+		"Hari ke-%d (%s) | Kas: %s\nSaldo Station: %s | Wallet: %s\nEst. Bills: %s (Buffer %d%%: %s)\nKas Bebas: %s | Limit Siklus (%d%%): %s\nOrder Shift: %dx (%s) -> Est. Omzet: %s\nEst. Laba Kotor Stok: %s (+%d%% ROI)\nKas Pasca-Bills: %s | Proyeksi Net Shift: %s",
+		snap.day,
+		formatClockString(snap.clockTime),
+		snap.statusKas,
+		formatMoney(snap.stationMoney),
+		formatMoney(snap.walletMoney),
+		formatMoney(snap.estBills),
+		ShopConfig.BillsBufferPct,
+		formatMoney(snap.billsReserve),
+		formatMoney(snap.disposableStation),
+		ShopConfig.MaxCyclePct,
+		formatMoney(snap.cycleStation),
+		ShopState.ShiftOrderCount,
+		formatMoney(ShopState.ShiftOrderCost),
+		formatMoney(ShopState.ShiftProjectedRevenue),
+		formatMoney(ShopState.ShiftProjectedGrossProfit),
+		roiPct,
+		formatMoney(kasPascaBills),
+		formatMoney(estNetShift)
+	)
+
+	if force or rendered ~= ShopState.LastShiftRender then
+		ShopState.LastShiftRender = rendered
+		if ShopState.ProfitParagraph and ShopState.ProfitParagraph.Set then
+			pcall(function()
+				ShopState.ProfitParagraph:Set({
+					Title = "Proyeksi Profit & Bills (1 Shift)",
+					Content = rendered,
+				})
+			end)
+		end
+	end
+	return snap
+end
+
+local function buildShopOrderPlan(budgetLimit, quickDelivery)
+	if not isFiniteNumber(budgetLimit) or budgetLimit <= 0.01 then
+		return nil
+	end
+	if not ReplicatedStorage then
+		return nil
+	end
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	local products = assets and assets:FindFirstChild("Products")
+	if not products then
+		return nil
+	end
+
+	local wFuel = (ShopConfig.LowStockEnabled and ShopConfig.CatFuel) and math.max(0, ShopConfig.BudgetFuelPct) or 0
+	local wGeneral = (ShopConfig.LowStockEnabled and ShopConfig.CatGeneral) and math.max(0, ShopConfig.BudgetGeneralPct) or 0
+	local wGarage = (ShopConfig.LowStockEnabled and ShopConfig.CatGarage) and math.max(0, ShopConfig.BudgetGaragePct) or 0
+	local wDiscount = ShopConfig.DiscountEnabled and math.max(0, ShopConfig.BudgetDiscountPct) or 0
+	local totalW = wFuel + wGeneral + wGarage + wDiscount
+	if totalW <= 0 then
+		return nil
+	end
+
+	local capFuel = roundMoney(budgetLimit * (wFuel / totalW))
+	local capGeneral = roundMoney(budgetLimit * (wGeneral / totalW))
+	local capGarage = roundMoney(budgetLimit * (wGarage / totalW))
+	local capDiscount = roundMoney(budgetLimit * (wDiscount / totalW))
+
+	local fuelList = {}
+	local generalList = {}
+	local garageList = {}
+	local discountList = {}
+
+	local minDiscFrac = (ShopConfig.MinDiscountPct / 100) - 1e-6
+	local lowThreshFrac = ShopConfig.LowStockPct / 100
+
+	for _, prodObj in ipairs(products:GetChildren()) do
+		local name = prodObj.Name
+		local entry = getShopEntry(name)
+		if not isProductHidden(name, entry) and prodObj:GetAttribute("Unlocked") == true then
+			local category = prodObj:GetAttribute("Category") or (entry and entry.Category) or "General"
+			if isCategoryEnabled(category) then
+				local capacity = math.floor(tonumber(prodObj:GetAttribute("StorageCapacity")) or 0)
+				if capacity > 0 then
+					local stored = math.max(0, tonumber(prodObj:GetAttribute("StoredQuantity")) or 0)
+					local incoming = math.max(0, tonumber(prodObj:GetAttribute("IncomingStock")) or 0)
+					local effectiveStock = stored + incoming
+					local maxBuy = math.max(0, math.floor(capacity - effectiveStock))
+
+					if maxBuy > 0 then
+						local discount = tonumber(prodObj:GetAttribute("Discount")) or 0
+						if not isFiniteNumber(discount) then
+							discount = 0
+						end
+						local isMarkup = (discount < -1e-6)
+						local unitPrice = getShopUnitBuyPrice(name, discount, entry)
+
+						if unitPrice > 0 then
+							local sellPrice = getShopUnitSellPrice(name, category, entry, prodObj:GetAttribute("Sale"))
+							local roi = 0
+							if sellPrice > 0 and unitPrice > 0 then
+								roi = (sellPrice - unitPrice) / unitPrice
+							end
+
+							local lowTarget
+							local discTarget
+							if category == "Fuel" then
+								-- Fuel always aims for 100% full storage
+								lowTarget = capacity
+								discTarget = capacity
+							else
+								lowTarget = math.min(capacity, math.max(1, math.ceil(capacity * (ShopConfig.TargetFillLowPct / 100))))
+								discTarget = math.min(capacity, math.max(1, math.ceil(capacity * (ShopConfig.TargetFillDiscountPct / 100))))
+							end
+
+							local lowThresholdUnits = math.floor((capacity * lowThreshFrac) + 1e-6)
+							local allowWhenMarkup = (effectiveStock == 0)
+							local lowTrigger = ShopConfig.LowStockEnabled and (effectiveStock <= lowThresholdUnits) and (not isMarkup or allowWhenMarkup)
+							local discTrigger = ShopConfig.DiscountEnabled and (not isMarkup) and (discount >= minDiscFrac)
+
+							local desiredLow = 0
+							if lowTrigger then
+								desiredLow = math.max(0, math.min(maxBuy, lowTarget - math.floor(effectiveStock)))
+							end
+
+							local desiredDisc = 0
+							if discTrigger then
+								desiredDisc = math.max(0, math.min(maxBuy, discTarget - math.floor(effectiveStock)))
+							end
+
+							if desiredLow > 0 or desiredDisc > 0 then
+								local ratio = effectiveStock / capacity
+								local cand = {
+									name = name,
+									category = category,
+									unitPrice = unitPrice,
+									sellPrice = sellPrice,
+									roi = roi,
+									discount = discount,
+									effectiveStock = effectiveStock,
+									ratio = ratio,
+									maxBuy = maxBuy,
+									desiredLow = desiredLow,
+									desiredDisc = desiredDisc,
+								}
+								if desiredLow > 0 then
+									if category == "Fuel" then
+										table.insert(fuelList, cand)
+									elseif category == "General" then
+										table.insert(generalList, cand)
+									elseif category == "Garage" then
+										table.insert(garageList, cand)
+									end
+								end
+								if desiredDisc > 0 then
+									table.insert(discountList, cand)
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local function compareLow(a, b)
+		local aEmpty = (a.effectiveStock == 0)
+		local bEmpty = (b.effectiveStock == 0)
+		if aEmpty ~= bEmpty then
+			return aEmpty
+		end
+		if math.abs(a.ratio - b.ratio) > 1e-6 then
+			return a.ratio < b.ratio
+		end
+		if math.abs(a.roi - b.roi) > 1e-6 then
+			return a.roi > b.roi
+		end
+		return a.name < b.name
+	end
+
+	local function compareDiscount(a, b)
+		if math.abs(a.discount - b.discount) > 1e-6 then
+			return a.discount > b.discount
+		end
+		local aEmpty = (a.effectiveStock == 0)
+		local bEmpty = (b.effectiveStock == 0)
+		if aEmpty ~= bEmpty then
+			return aEmpty
+		end
+		if math.abs(a.roi - b.roi) > 1e-6 then
+			return a.roi > b.roi
+		end
+		return a.name < b.name
+	end
+
+	table.sort(fuelList, compareLow)
+	table.sort(generalList, compareLow)
+	table.sort(garageList, compareLow)
+	table.sort(discountList, compareDiscount)
+
+	local cart = {}
+	local bought = {}
+	local runningSubtotal = 0
+	local currentOrderTotal = 0
+	local projectedRevenue = 0
+
+	local function packBucket(list, bucketCap, isDiscountPass)
+		if bucketCap <= 0.01 or #list == 0 then
+			return 0
+		end
+		local bucketSpent = 0
+		for _, cand in ipairs(list) do
+			local bucketLeft = bucketCap - bucketSpent
+			local cycleLeft = budgetLimit - currentOrderTotal
+			if bucketLeft <= 0.005 or cycleLeft <= 0.005 then
+				break
+			end
+			local passCap = isDiscountPass and cand.desiredDisc or cand.desiredLow
+			local already = bought[cand.name] or 0
+			local room = math.min(cand.maxBuy, passCap) - already
+
+			if room > 0 then
+				local allowedLeft = math.min(bucketLeft, cycleLeft)
+				local maxSub = roundMoney(cand.unitPrice * room)
+				local fullNewTotal = getShopOrderTotal(runningSubtotal + maxSub, quickDelivery)
+				local fullMarginal = roundMoney(fullNewTotal - currentOrderTotal)
+
+				local bestQty = 0
+				if fullMarginal <= allowedLeft + 1e-7 then
+					bestQty = room
+				else
+					local lo = 1
+					local hi = room
+					while lo <= hi do
+						local mid = math.floor((lo + hi) / 2)
+						local sub = roundMoney(cand.unitPrice * mid)
+						local newTot = getShopOrderTotal(runningSubtotal + sub, quickDelivery)
+						local marginal = roundMoney(newTot - currentOrderTotal)
+						if marginal <= allowedLeft + 1e-7 then
+							bestQty = mid
+							lo = mid + 1
+						else
+							hi = mid - 1
+						end
+					end
+				end
+
+				if bestQty > 0 then
+					local addSub = roundMoney(cand.unitPrice * bestQty)
+					local newTotal = getShopOrderTotal(runningSubtotal + addSub, quickDelivery)
+					local marginal = roundMoney(newTotal - currentOrderTotal)
+					runningSubtotal = roundMoney(runningSubtotal + addSub)
+					currentOrderTotal = newTotal
+					bucketSpent = roundMoney(bucketSpent + marginal)
+					bought[cand.name] = already + bestQty
+					cart[cand.name] = bought[cand.name]
+					projectedRevenue = roundMoney(projectedRevenue + (cand.sellPrice * bestQty))
+				end
+			end
+		end
+		return bucketSpent
+	end
+
+	-- Pass 1: Dedicated bucket caps (Discount strictly bounded to capDiscount)
+	packBucket(fuelList, capFuel, false)
+	packBucket(generalList, capGeneral, false)
+	packBucket(garageList, capGarage, false)
+	packBucket(discountList, capDiscount, true)
+
+	-- Pass 2: Selective rollover of unused cycle budget to non-discount categories ONLY
+	local remainingCycle = roundMoney(math.max(0, budgetLimit - currentOrderTotal))
+	if remainingCycle > 0.01 then
+		packBucket(fuelList, remainingCycle, false)
+		remainingCycle = roundMoney(math.max(0, budgetLimit - currentOrderTotal))
+	end
+	if remainingCycle > 0.01 then
+		packBucket(generalList, remainingCycle, false)
+		remainingCycle = roundMoney(math.max(0, budgetLimit - currentOrderTotal))
+	end
+	if remainingCycle > 0.01 then
+		packBucket(garageList, remainingCycle, false)
+	end
+
+	local itemCount = 0
+	local previewParts = {}
+	for prodName, qty in pairs(cart) do
+		itemCount = itemCount + 1
+		if #previewParts < 4 then
+			table.insert(previewParts, string.format("%s x%d", prodName, qty))
+		end
+	end
+	if itemCount == 0 then
+		return nil
+	end
+	table.sort(previewParts)
+	local summary = table.concat(previewParts, ", ")
+	if itemCount > 4 then
+		summary = summary .. string.format(" (+%d lainnya)", itemCount - 4)
+	end
+
+	return {
+		cart = cart,
+		totalCost = currentOrderTotal,
+		projectedRevenue = projectedRevenue,
+		itemCount = itemCount,
+		summary = summary,
+	}
+end
+
+local function stepAutoBuyStock(forceNow)
+	if not Running then
+		return false
+	end
+
+	local snap = updateShiftProfitUI(false)
+
+	if AutoFarmPaused or isStationTransitioning() then
+		return false
+	end
+	if Workspace:GetAttribute("TutorialMode") == true then
+		if forceNow then
+			updateShopStatusUI("TutorialMode aktif: Auto Buy Stock dilewati.")
+		end
+		return false
+	end
+	if not ShopConfig.LowStockEnabled and not ShopConfig.DiscountEnabled then
+		return false
+	end
+
+	local now = os.clock()
+	if ShopState.OrderInFlight and (now - ShopState.OrderStartedAt) >= 15.0 then
+		ShopState.OrderInFlight = false
+		ShopState.OrderStartedAt = 0
+	end
+	if not forceNow and (ShopState.OrderInFlight or now < ShopState.OrderNextAttemptAt) then
+		return false
+	end
+
+	local shopFunc = getShopFunc()
+	if not shopFunc then
+		if forceNow then
+			updateShopStatusUI("Remote ShopFunc tidak ditemukan.")
+		end
+		return false
+	end
+
+	local plan = nil
+	local useWallet = false
+	local paymentLabel = "Station"
+
+	if ShopConfig.PaymentMode == "Station Only" or ShopConfig.PaymentMode == "Auto (Station -> Wallet)" then
+		if hasPurchaseStockPermission() and snap.cycleStation > 0.01 then
+			plan = buildShopOrderPlan(snap.cycleStation, ShopConfig.QuickDelivery)
+		end
+	end
+
+	if not plan and (ShopConfig.PaymentMode == "Wallet Only" or ShopConfig.PaymentMode == "Auto (Station -> Wallet)") then
+		if canUseWalletForStock() and snap.cycleWallet > 0.01 then
+			local walletPlan = buildShopOrderPlan(snap.cycleWallet, ShopConfig.QuickDelivery)
+			if walletPlan then
+				plan = walletPlan
+				useWallet = true
+				paymentLabel = "Wallet"
+			end
+		end
+	end
+
+	if not plan then
+		ShopState.OrderNextAttemptAt = now + 4.0
+		if forceNow then
+			updateShopStatusUI("Tidak ada stok perlu dibeli / budget belum mencukupi.")
+		end
+		return false
+	end
+
+	local quickFlag = (ShopConfig.QuickDelivery == true)
+	local walletArg = nil
+	if useWallet then
+		walletArg = true
+	end
+
+	ShopState.OrderInFlight = true
+	ShopState.OrderStartedAt = now
+	updateShopStatusUI(string.format("Mengirim order (%s | %s): %s", paymentLabel, formatMoney(plan.totalCost), plan.summary))
+
+	task.spawn(function()
+		local ok, res = pcall(shopFunc.InvokeServer, shopFunc, "SendOrder", { plan.cart, quickFlag, walletArg })
+		ShopState.OrderInFlight = false
+		ShopState.OrderStartedAt = 0
+		local doneAt = os.clock()
+		if ok and res then
+			Stats.Orders = Stats.Orders + 1
+			ShopState.ShiftOrderCount = ShopState.ShiftOrderCount + 1
+			ShopState.ShiftOrderCost = roundMoney(ShopState.ShiftOrderCost + plan.totalCost)
+			ShopState.ShiftProjectedRevenue = roundMoney(ShopState.ShiftProjectedRevenue + plan.projectedRevenue)
+			ShopState.ShiftProjectedGrossProfit = roundMoney(ShopState.ShiftProjectedRevenue - ShopState.ShiftOrderCost)
+			ShopState.OrderNextAttemptAt = doneAt + 4.0
+			updateShopStatusUI(string.format("Order #%d Sukses (%s | %s): %s", Stats.Orders, paymentLabel, formatMoney(plan.totalCost), plan.summary))
+			updateShiftProfitUI(true)
+			updateStatusUI()
+		else
+			ShopState.OrderNextAttemptAt = doneAt + 8.0
+			updateShopStatusUI(string.format("Order gagal/ditolak (%s) - retry 8s", paymentLabel))
+		end
+	end)
+
+	return true
+end
+
+ShopController.updateShiftProfitUI = updateShiftProfitUI
+ShopController.stepAutoBuyStock = stepAutoBuyStock
+end
+
+---------------------------------------
 -- ESP / HIGHLIGHT MANAGER (<= 25)
 ---------------------------------------
 local function clearHighlights()
@@ -2545,6 +3456,7 @@ task.spawn(function()
 				if AutoClaimPaycheck then
 					stepAutoClaimPaycheck()
 				end
+				ShopController.stepAutoBuyStock(false)
 
 				local urgentBloxBull = hasUrgentBloxBull(character, rootPart)
 
@@ -2855,6 +3767,21 @@ local function fullCleanup()
 	AutoStopThief = false
 	AutoBuyBloxBull = false
 	AutoClaimPaycheck = false
+	ShopConfig.LowStockEnabled = false
+	ShopConfig.DiscountEnabled = false
+	ShopState.ShopFuncRemote = nil
+	ShopState.OrderInFlight = false
+	ShopState.OrderStartedAt = 0
+	ShopState.OrderNextAttemptAt = 0
+	ShopState.LastOrderSummary = "Belum ada order otomatis."
+	ShopState.LastStatusRender = ""
+	ShopState.LastShiftRender = ""
+	ShopState.ShiftDay = nil
+	ShopState.ShiftStartMoney = nil
+	ShopState.ShiftOrderCount = 0
+	ShopState.ShiftOrderCost = 0
+	ShopState.ShiftProjectedRevenue = 0
+	ShopState.ShiftProjectedGrossProfit = 0
 	CrankSessionId = nil
 	CrankCyclePacket = nil
 	LastCrankTappedCycle = 0
@@ -2918,7 +3845,7 @@ local function fullCleanup()
 end
 
 ---------------------------------------
--- RAYFIELD UI (4 TABS)
+-- RAYFIELD UI (5 TABS)
 ---------------------------------------
 Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
@@ -2939,7 +3866,7 @@ local CheckoutTab = Window:CreateTab("Checkout", 4483362458)
 CheckoutTab:CreateSection("Status & Statistik")
 StatusParagraph = CheckoutTab:CreateParagraph({
 	Title = "Status & Statistik",
-	Content = "Status: Standby\nCheckout: 0 | Pump: 0 | Clean: 0 | Restock: 0 | Crank: 0 | Thief: 0 | Paycheck: 0 (Total: 0)",
+	Content = "Status: Standby\nCheckout: 0 | Pump: 0 | Clean: 0 | Restock: 0 | Crank: 0 | Thief: 0 | Paycheck: 0 | Orders: 0 (Total: 0)",
 })
 
 CheckoutTab:CreateButton({
@@ -2952,6 +3879,7 @@ CheckoutTab:CreateButton({
 		Stats.Crank = 0
 		Stats.Thief = 0
 		Stats.Paycheck = 0
+		Stats.Orders = 0
 		LastStatusRender = ""
 		updateStatusUI()
 	end,
@@ -3098,7 +4026,254 @@ StationTab:CreateSlider({
 	end,
 })
 
--- TAB 3: PLAYER & ESP
+-- TAB 3: SHOP & STOCK
+do
+local ShopTab = Window:CreateTab("Shop & Stock", 4483362458)
+
+ShopTab:CreateSection("Proyeksi Profit & Bills (1 Shift)")
+ShopState.ProfitParagraph = ShopTab:CreateParagraph({
+	Title = "Proyeksi Profit & Bills (1 Shift)",
+	Content = "Memuat data kas stasiun & estimasi bills...",
+})
+
+ShopState.StatusParagraph = ShopTab:CreateParagraph({
+	Title = "Status Auto Buy Stock",
+	Content = "Belum ada order otomatis.",
+})
+
+ShopTab:CreateButton({
+	Name = "Cek & Beli Stock Sekarang",
+	Callback = function()
+		ShopController.stepAutoBuyStock(true)
+	end,
+})
+
+ShopTab:CreateButton({
+	Name = "Reset Proyeksi Shift",
+	Callback = function()
+		ShopState.ShiftDay = nil
+		ShopState.ShiftStartMoney = nil
+		ShopState.ShiftOrderCount = 0
+		ShopState.ShiftOrderCost = 0
+		ShopState.ShiftProjectedRevenue = 0
+		ShopState.ShiftProjectedGrossProfit = 0
+		ShopController.updateShiftProfitUI(true)
+	end,
+})
+
+ShopTab:CreateSection("Auto Buy Stock & Diskon")
+ShopTab:CreateToggle({
+	Name = "Auto Buy Low Stock (Gudang Menipis)",
+	CurrentValue = false,
+	Flag = "AutoBuyLowStockToggle",
+	Callback = function(Value)
+		ShopConfig.LowStockEnabled = Value
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Trigger Low Stock",
+	Range = { 0, 80 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 25,
+	Flag = "AutoBuyLowStockPctSlider",
+	Callback = function(Value)
+		ShopConfig.LowStockPct = Value
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Target Isi Low Stock (Toko/Garage)",
+	Range = { 20, 100 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 50,
+	Flag = "AutoBuyTargetFillLowSlider",
+	Callback = function(Value)
+		ShopConfig.TargetFillLowPct = Value
+	end,
+})
+
+ShopTab:CreateToggle({
+	Name = "Auto Buy Diskon (Otomatis)",
+	CurrentValue = false,
+	Flag = "AutoBuyDiscountToggle",
+	Callback = function(Value)
+		ShopConfig.DiscountEnabled = Value
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Minimal Diskon %",
+	Range = { 5, 60 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 15,
+	Flag = "AutoBuyMinDiscountSlider",
+	Callback = function(Value)
+		ShopConfig.MinDiscountPct = Value
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Target Isi Diskon (Toko/Garage)",
+	Range = { 20, 100 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 60,
+	Flag = "AutoBuyTargetFillDiscountSlider",
+	Callback = function(Value)
+		ShopConfig.TargetFillDiscountPct = Value
+	end,
+})
+
+ShopTab:CreateSection("Filter Kategori Produk")
+ShopTab:CreateToggle({
+	Name = "Beli Produk Toko (General)",
+	CurrentValue = true,
+	Flag = "AutoBuyCatGeneralToggle",
+	Callback = function(Value)
+		ShopConfig.CatGeneral = Value
+	end,
+})
+
+ShopTab:CreateToggle({
+	Name = "Beli Fuel / BBM (Auto 100% Full)",
+	CurrentValue = true,
+	Flag = "AutoBuyCatFuelToggle",
+	Callback = function(Value)
+		ShopConfig.CatFuel = Value
+	end,
+})
+
+ShopTab:CreateToggle({
+	Name = "Beli Sparepart Garage",
+	CurrentValue = false,
+	Flag = "AutoBuyCatGarageToggle",
+	Callback = function(Value)
+		ShopConfig.CatGarage = Value
+	end,
+})
+
+ShopTab:CreateSection("Alokasi Budget (% Kas Bebas)")
+ShopTab:CreateSlider({
+	Name = "Max Belanja per Siklus (% Kas Bebas)",
+	Range = { 10, 100 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 60,
+	Flag = "AutoBuyMaxCyclePctSlider",
+	Callback = function(Value)
+		ShopConfig.MaxCyclePct = Value
+		ShopController.updateShiftProfitUI(true)
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Budget Low Stock Toko",
+	Range = { 0, 100 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 40,
+	Flag = "AutoBuyBudgetGeneralSlider",
+	Callback = function(Value)
+		ShopConfig.BudgetGeneralPct = Value
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Budget Fuel / BBM",
+	Range = { 0, 100 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 35,
+	Flag = "AutoBuyBudgetFuelSlider",
+	Callback = function(Value)
+		ShopConfig.BudgetFuelPct = Value
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Budget Barang Diskon (Strict)",
+	Range = { 0, 100 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 15,
+	Flag = "AutoBuyBudgetDiscountSlider",
+	Callback = function(Value)
+		ShopConfig.BudgetDiscountPct = Value
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Budget Sparepart Garage",
+	Range = { 0, 100 },
+	Increment = 5,
+	Suffix = "%",
+	CurrentValue = 10,
+	Flag = "AutoBuyBudgetGarageSlider",
+	Callback = function(Value)
+		ShopConfig.BudgetGaragePct = Value
+	end,
+})
+
+ShopTab:CreateSection("Pembayaran, Pengiriman & Proteksi Bills")
+ShopTab:CreateDropdown({
+	Name = "Sumber Dana Pembelian",
+	Options = { "Station Only", "Auto (Station -> Wallet)", "Wallet Only" },
+	CurrentOption = { "Station Only" },
+	MultipleOptions = false,
+	Flag = "AutoBuyPaymentDropdown",
+	Callback = function(Value)
+		local selected = Value
+		if type(Value) == "table" then
+			selected = Value[1]
+		end
+		if type(selected) == "string" and selected ~= "" then
+			ShopConfig.PaymentMode = selected
+		end
+	end,
+})
+
+ShopTab:CreateToggle({
+	Name = "Quick Delivery (Pengiriman Cepat +Fee)",
+	CurrentValue = false,
+	Flag = "AutoBuyQuickDeliveryToggle",
+	Callback = function(Value)
+		ShopConfig.QuickDelivery = Value
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Buffer Cadangan Est. Bills",
+	Range = { 100, 200 },
+	Increment = 10,
+	Suffix = "%",
+	CurrentValue = 120,
+	Flag = "AutoBuyBillsBufferSlider",
+	Callback = function(Value)
+		ShopConfig.BillsBufferPct = Value
+		ShopController.updateShiftProfitUI(true)
+	end,
+})
+
+ShopTab:CreateSlider({
+	Name = "Reserve Money (Batas Kas Aman)",
+	Range = { 0, 1000 },
+	Increment = 10,
+	Suffix = "$",
+	CurrentValue = 50,
+	Flag = "AutoBuyReserveSlider",
+	Callback = function(Value)
+		ShopConfig.ReserveMoney = Value
+		ShopController.updateShiftProfitUI(true)
+	end,
+})
+
+end
+
+-- TAB 4: PLAYER & ESP
 local PlayerTab = Window:CreateTab("Player & ESP", 4483362458)
 
 PlayerTab:CreateSection("Karakter & Utility")
@@ -3233,7 +4408,7 @@ PlayerTab:CreateToggle({
 	end,
 })
 
--- TAB 4: SETTINGS & DEBUG
+-- TAB 5: SETTINGS & DEBUG
 local SettingsTab = Window:CreateTab("Settings & Debug", 4483362458)
 
 SettingsTab:CreateSection("Keybinds")
@@ -3299,6 +4474,7 @@ SettingsTab:CreateButton({
 })
 
 updateStatusUI("Standby")
+ShopController.updateShiftProfitUI(true)
 pcall(function()
 	Rayfield:LoadConfiguration()
 end)
